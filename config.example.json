@@ -1,0 +1,26 @@
+{
+  "host": "127.0.0.1",
+  "port": 18787,
+  "publicBaseUrl": "https://desktop-pl0iie1.tail59f5f7.ts.net",
+  "maxOutputChars": 2000000,
+  "expectedDevices": [
+    {
+      "id": "desktop-pl0iie1",
+      "label": "Windows",
+      "platform": "win32",
+      "aliases": ["windows", "win", "desktoppl0iie1", "desktop-pl0iie1"]
+    },
+    {
+      "id": "mac",
+      "label": "Mac",
+      "platform": "darwin",
+      "aliases": ["mac", "macbook"]
+    },
+    {
+      "id": "dn2101",
+      "label": "Android (DSH Go)",
+      "platform": "android",
+      "aliases": ["android", "dn2101", "dsh", "dsh-go"]
+    }
+  ]
+}

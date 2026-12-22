@@ -1,0 +1,9 @@
+node_modules/
+data/
+runtime/
+deploy/out/
+tools/
+config.json
+*.log
+.env
+.DS_Store

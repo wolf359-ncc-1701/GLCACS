@@ -1,0 +1,654 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { WebSocketServer, WebSocket } from 'ws';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
+const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timeout']);
+const VALID_STATUSES = new Set(['queued', 'running', ...TERMINAL_STATUSES]);
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml'
+};
+
+export function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function atomicWrite(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const temp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, content);
+  fs.renameSync(temp, filePath);
+}
+
+export function loadSecrets(dataDir, env = process.env) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const file = path.join(dataDir, 'secrets.json');
+  let stored = {};
+  try {
+    stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {}
+  const secrets = {
+    bridgeToken: env.GLCACS_BRIDGE_TOKEN || stored.bridgeToken || crypto.randomBytes(32).toString('base64url'),
+    consoleToken: env.GLCACS_CONSOLE_TOKEN || stored.consoleToken || crypto.randomBytes(32).toString('base64url')
+  };
+  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN) {
+    atomicWrite(file, JSON.stringify({ ...stored, ...secrets }, null, 2));
+    try { fs.chmodSync(file, 0o600); } catch {}
+  }
+  return secrets;
+}
+
+export function loadConfig(rootDir = ROOT_DIR) {
+  const configPath = process.env.GLCACS_CONFIG || path.join(rootDir, 'config.json');
+  const defaults = JSON.parse(fs.readFileSync(path.join(rootDir, 'config.example.json'), 'utf8'));
+  let userConfig = {};
+  try { userConfig = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')); } catch {}
+  return {
+    ...defaults,
+    ...userConfig,
+    port: Number(process.env.GLCACS_PORT || userConfig.port || defaults.port),
+    host: process.env.GLCACS_HOST || userConfig.host || defaults.host,
+    publicBaseUrl: process.env.GLCACS_PUBLIC_BASE_URL || userConfig.publicBaseUrl || defaults.publicBaseUrl,
+    expectedDevices: userConfig.expectedDevices || defaults.expectedDevices
+  };
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function publicSummary(task) {
+  const { output, ...summary } = task;
+  return {
+    ...summary,
+    prompt: task.prompt ? task.prompt.slice(0, 240) : undefined,
+    command: task.command ? task.command.slice(0, 240) : undefined,
+    outputChars: output.length
+  };
+}
+
+class TaskStore {
+  constructor(dataDir, maxOutputChars = 2_000_000) {
+    this.dataDir = dataDir;
+    this.maxOutputChars = maxOutputChars;
+    this.tasks = new Map();
+    this.listeners = new Set();
+    this.persistTimer = null;
+    this.timers = new Map();
+    this.file = path.join(dataDir, 'tasks.json');
+    this.auditFile = path.join(dataDir, 'audit.jsonl');
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      for (const task of saved) {
+        if (task.status === 'running' || task.status === 'queued') {
+          task.status = 'failed';
+          task.error = 'Control server restarted before task completion';
+          task.finishedAt = new Date().toISOString();
+        }
+        this.tasks.set(task.id, task);
+      }
+    } catch {}
+  }
+
+  list({ limit = 50, status, target } = {}) {
+    let items = [...this.tasks.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+    if (status) items = items.filter((t) => t.status === status);
+    if (target) items = items.filter((t) => t.target === target || t.deviceId === target);
+    return items.slice(0, clampInt(limit, 1, 200, 50)).map(publicSummary);
+  }
+
+  get(id) {
+    return this.tasks.get(id);
+  }
+
+  create(input, deviceInfo) {
+    const now = Date.now();
+    const id = crypto.randomBytes(8).toString('hex');
+    const task = {
+      id,
+      target: String(input.target).trim(),
+      deviceId: deviceInfo?.id || String(input.target).trim(),
+      deviceLabel: deviceInfo?.label || deviceInfo?.name || String(input.target).trim(),
+      kind: input.kind,
+      agent: input.agent || null,
+      prompt: input.prompt || '',
+      command: input.command || '',
+      cwd: input.cwd || '',
+      sessionId: input.sessionId || '',
+      timeoutSec: clampInt(input.timeoutSec, 5, 7200, input.kind === 'agent' ? 900 : 120),
+      status: 'queued',
+      createdAt: new Date(now).toISOString(),
+      createdAtMs: now,
+      startedAt: null,
+      finishedAt: null,
+      exitCode: null,
+      output: '',
+      truncatedOutput: false,
+      error: null,
+      resultSummary: null,
+      resultMeta: null
+    };
+    this.tasks.set(id, task);
+    this.prune();
+    this.audit('created', task);
+    this.persistSoon();
+    return task;
+  }
+
+  appendOutput(task, data) {
+    if (!task || !data || TERMINAL_STATUSES.has(task.status)) return;
+    task.output += String(data);
+    if (task.output.length > this.maxOutputChars) {
+      task.output = `[earlier output truncated]\n${task.output.slice(-this.maxOutputChars)}`;
+      task.truncatedOutput = true;
+    }
+    this.persistSoon();
+  }
+
+  transition(task, status, patch = {}) {
+    if (!task || !VALID_STATUSES.has(status)) return;
+    if (TERMINAL_STATUSES.has(task.status)) return;
+    task.status = status;
+    Object.assign(task, patch);
+    if (status === 'running' && !task.startedAt) task.startedAt = new Date().toISOString();
+    if (TERMINAL_STATUSES.has(status)) {
+      task.finishedAt = new Date().toISOString();
+      this.clearTimer(task.id);
+      this.audit(status, task);
+    }
+    this.persistSoon();
+    for (const listener of this.listeners) listener(task);
+  }
+
+  scheduleTimeout(task, onTimeout, extraMs = 30_000) {
+    this.clearTimer(task.id);
+    const timer = setTimeout(() => {
+      this.timers.delete(task.id);
+      onTimeout(task);
+    }, task.timeoutSec * 1000 + extraMs);
+    timer.unref?.();
+    this.timers.set(task.id, timer);
+  }
+
+  clearTimer(id) {
+    if (this.timers.has(id)) clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
+  }
+
+  prune() {
+    if (this.tasks.size <= 500) return;
+    const ordered = [...this.tasks.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+    for (const old of ordered.slice(500)) {
+      if (TERMINAL_STATUSES.has(old.status)) {
+        this.tasks.delete(old.id);
+        this.clearTimer(old.id);
+      }
+    }
+  }
+
+  persistSoon() {
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      try { atomicWrite(this.file, JSON.stringify([...this.tasks.values()])); } catch (error) {
+        console.error('[glcacs] task persistence failed:', error.message);
+      }
+    }, 250);
+    this.persistTimer.unref?.();
+  }
+
+  flush() {
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = null;
+    try { atomicWrite(this.file, JSON.stringify([...this.tasks.values()])); } catch {}
+  }
+
+  audit(event, task) {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.appendFileSync(this.auditFile, JSON.stringify({
+        time: new Date().toISOString(),
+        event,
+        id: task.id,
+        target: task.target,
+        deviceId: task.deviceId,
+        kind: task.kind,
+        agent: task.agent,
+        status: task.status,
+        exitCode: task.exitCode,
+        error: task.error
+      }) + '\n');
+    } catch {}
+  }
+}
+
+function securityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+}
+
+function sendJson(res, statusCode, value) {
+  securityHeaders(res);
+  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(value));
+}
+
+function sendError(res, statusCode, code, message) {
+  sendJson(res, statusCode, { error: { code, message } });
+}
+
+async function readJsonBody(req, maxBytes = 1_000_000) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) throw Object.assign(new Error('Request body too large'), { statusCode: 413 });
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+    throw Object.assign(new Error('Invalid JSON body'), { statusCode: 400 });
+  }
+}
+
+function bearerFrom(req) {
+  const value = req.headers.authorization || '';
+  return value.startsWith('Bearer ') ? value.slice(7).trim() : '';
+}
+
+export function createControlServer(options = {}) {
+  const rootDir = options.rootDir || ROOT_DIR;
+  const config = options.config || loadConfig(rootDir);
+  const dataDir = options.dataDir || process.env.GLCACS_DATA_DIR || path.join(rootDir, 'data');
+  const secrets = options.secrets || loadSecrets(dataDir, options.env || process.env);
+  const store = new TaskStore(dataDir, config.maxOutputChars || 2_000_000);
+  const bridges = new Map();
+  const bridgeSockets = new Map();
+  const authFailures = new Map();
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  let server = null;
+
+  function resolveTarget(target) {
+    const needle = String(target || '').trim().toLowerCase();
+    if (!needle) return null;
+    const connected = [...bridges.values()];
+    for (const bridge of connected) {
+      const names = [bridge.info.deviceId, bridge.info.name, bridge.info.hostname, ...(bridge.info.aliases || [])]
+        .filter(Boolean).map((v) => String(v).toLowerCase());
+      if (names.includes(needle)) return { online: true, bridge, id: bridge.info.deviceId, label: bridge.info.name || bridge.info.deviceId };
+    }
+    for (const expected of config.expectedDevices || []) {
+      const names = [expected.id, expected.label, ...(expected.aliases || [])]
+        .filter(Boolean).map((v) => String(v).toLowerCase());
+      if (names.includes(needle)) {
+        return { online: false, bridge: null, id: expected.id, label: expected.label || expected.id };
+      }
+    }
+    return null;
+  }
+
+  function sendToBridge(bridge, message) {
+    if (bridge && bridge.ws.readyState === WebSocket.OPEN) {
+      bridge.ws.send(JSON.stringify(message));
+      return true;
+    }
+    return false;
+  }
+
+  function dispatch(task, bridge) {
+    if (task.status !== 'queued') return false;
+    task.deviceId = bridge.info.deviceId;
+    task.deviceLabel = bridge.info.name || bridge.info.deviceId;
+    const sent = sendToBridge(bridge, {
+      type: 'task.start',
+      task: {
+        id: task.id,
+        kind: task.kind,
+        agent: task.agent,
+        command: task.command,
+        prompt: task.prompt,
+        cwd: task.cwd || undefined,
+        timeoutSec: task.timeoutSec,
+        sessionId: task.sessionId || undefined
+      }
+    });
+    if (sent) {
+      store.scheduleTimeout(task, (expired) => {
+        sendToBridge(bridge, { type: 'task.cancel', id: expired.id, reason: 'timeout' });
+        store.transition(expired, 'timeout', { error: `Task exceeded ${expired.timeoutSec}s timeout` });
+      });
+    }
+    return sent;
+  }
+
+  function flushQueuedForBridge(bridge) {
+    const aliases = new Set([bridge.info.deviceId, bridge.info.name, bridge.info.hostname, ...(bridge.info.aliases || [])]
+      .filter(Boolean).map((v) => String(v).toLowerCase()));
+    for (const task of store.tasks.values()) {
+      if (task.status === 'queued' && task.deviceId === bridge.info.deviceId) dispatch(task, bridge);
+      else if (task.status === 'queued' && aliases.has(task.target.toLowerCase())) dispatch(task, bridge);
+    }
+  }
+
+  function handleBridgeMessage(bridge, raw) {
+    bridge.lastSeen = Date.now();
+    let msg;
+    try { msg = JSON.parse(String(raw)); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'ping') {
+      sendToBridge(bridge, { type: 'pong', time: new Date().toISOString() });
+      return;
+    }
+    if (msg.type === 'profiles' && Array.isArray(msg.profiles)) {
+      bridge.info.profiles = msg.profiles.slice(0, 50);
+      return;
+    }
+    const task = msg.id ? store.get(String(msg.id)) : null;
+    if (task && task.deviceId !== bridge.info.deviceId) return;
+    switch (msg.type) {
+      case 'task.accepted':
+        store.transition(task, 'running');
+        break;
+      case 'task.output':
+        store.appendOutput(task, msg.data);
+        break;
+      case 'task.result': {
+        const status = TERMINAL_STATUSES.has(msg.status) ? msg.status : 'failed';
+        store.transition(task, status, {
+          exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : (status === 'succeeded' ? 0 : null),
+          error: msg.error || (status === 'succeeded' ? null : task.error),
+          resultSummary: msg.summary ? String(msg.summary).slice(0, 20_000) : null,
+          resultMeta: msg.meta || null
+        });
+        break;
+      }
+    }
+  }
+
+  wss.on('connection', (ws) => {
+    let bridge = null;
+    const helloTimer = setTimeout(() => {
+      if (!bridge) ws.close(4401, 'hello timeout');
+    }, 10_000);
+    helloTimer.unref?.();
+
+    ws.on('message', (raw) => {
+      if (!bridge) {
+        let msg;
+        try { msg = JSON.parse(String(raw)); } catch { ws.close(4400, 'bad json'); return; }
+        if (msg.type !== 'hello' || !safeEqual(msg.token || '', secrets.bridgeToken)) {
+          ws.close(4401, 'unauthorized');
+          return;
+        }
+        clearTimeout(helloTimer);
+        const deviceId = String(msg.deviceId || msg.hostname || '').trim().slice(0, 100);
+        if (!deviceId) { ws.close(4400, 'deviceId required'); return; }
+        const info = {
+          deviceId,
+          name: String(msg.name || deviceId).slice(0, 100),
+          hostname: String(msg.hostname || '').slice(0, 100),
+          platform: String(msg.platform || '').slice(0, 50),
+          aliases: Array.isArray(msg.aliases) ? msg.aliases.map(String).slice(0, 30) : [],
+          defaultCwd: String(msg.defaultCwd || ''),
+          profiles: Array.isArray(msg.profiles) ? msg.profiles.slice(0, 50) : []
+        };
+        const previous = bridges.get(deviceId);
+        if (previous && previous.ws !== ws) previous.ws.close(4009, 'replaced by new connection');
+        bridge = { info, ws, lastSeen: Date.now() };
+        bridges.set(deviceId, bridge);
+        bridgeSockets.set(ws, bridge);
+        sendToBridge(bridge, { type: 'hello.ack', ok: true, serverTime: new Date().toISOString() });
+        flushQueuedForBridge(bridge);
+        return;
+      }
+      handleBridgeMessage(bridge, raw);
+    });
+
+    ws.on('close', () => {
+      clearTimeout(helloTimer);
+      bridgeSockets.delete(ws);
+      if (!bridge || bridges.get(bridge.info.deviceId)?.ws !== ws) return;
+      bridges.delete(bridge.info.deviceId);
+      for (const task of store.tasks.values()) {
+        if (task.deviceId === bridge.info.deviceId && task.status === 'running') {
+          store.transition(task, 'failed', { error: 'Bridge disconnected during task execution' });
+        }
+      }
+    });
+
+    ws.on('error', () => {});
+  });
+
+  const staleInterval = setInterval(() => {
+    const cutoff = Date.now() - 90_000;
+    for (const bridge of bridges.values()) {
+      if (bridge.lastSeen < cutoff) bridge.ws.terminate();
+    }
+  }, 30_000);
+  staleInterval.unref?.();
+
+  function requireAuth(req, res) {
+    const ip = req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (authFailures.get(ip) || []).filter((t) => now - t < 60_000);
+    if (recent.length >= 20) {
+      sendError(res, 429, 'rate_limited', 'Too many failed authentication attempts');
+      return false;
+    }
+    if (safeEqual(bearerFrom(req), secrets.consoleToken)) return true;
+    recent.push(now);
+    authFailures.set(ip, recent);
+    sendError(res, 401, 'unauthorized', 'Bearer token required');
+    return false;
+  }
+
+  function deviceStatus() {
+    const expected = config.expectedDevices || [];
+    const known = new Map();
+    for (const item of expected) {
+      known.set(item.id, {
+        id: item.id,
+        deviceId: item.id,
+        label: item.label || item.id,
+        platform: item.platform || '',
+        aliases: item.aliases || [],
+        online: false,
+        profiles: [],
+        defaultCwd: ''
+      });
+    }
+    for (const bridge of bridges.values()) {
+      known.set(bridge.info.deviceId, {
+        ...bridge.info,
+        id: bridge.info.deviceId,
+        label: bridge.info.name || bridge.info.deviceId,
+        online: true,
+        lastSeen: new Date(bridge.lastSeen).toISOString()
+      });
+    }
+    const devices = [...known.values()];
+    return { ok: true, onlineCount: devices.filter((d) => d.online).length, devices };
+  }
+
+  async function handleApi(req, res, url) {
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      return sendJson(res, 200, { ok: true, service: 'GLCACS', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
+    }
+    if (!requireAuth(req, res)) return;
+
+    if (req.method === 'GET' && url.pathname === '/api/status') {
+      return sendJson(res, 200, deviceStatus());
+    }
+    if (req.method === 'GET' && url.pathname === '/api/tasks') {
+      return sendJson(res, 200, {
+        tasks: store.list({
+          limit: url.searchParams.get('limit'),
+          status: url.searchParams.get('status') || undefined,
+          target: url.searchParams.get('target') || undefined
+        })
+      });
+    }
+    if (req.method === 'POST' && (url.pathname === '/api/tasks' || url.pathname === '/api/dispatch')) {
+      const input = await readJsonBody(req);
+      const target = String(input.target || '').trim();
+      if (!target) return sendError(res, 400, 'target_required', 'target is required');
+      const kind = input.kind || (input.command ? 'command' : 'agent');
+      if (kind !== 'command' && kind !== 'agent') return sendError(res, 400, 'invalid_kind', 'kind must be command or agent');
+      if (kind === 'command' && !String(input.command || '').trim()) {
+        return sendError(res, 400, 'command_required', 'command is required for command tasks');
+      }
+      if (kind === 'agent' && !String(input.prompt || '').trim()) {
+        return sendError(res, 400, 'prompt_required', 'prompt is required for agent tasks');
+      }
+      const resolved = resolveTarget(target);
+      if (!resolved) return sendError(res, 404, 'unknown_target', `Unknown target: ${target}`);
+      if (!resolved.online && input.queueOffline !== true) {
+        return sendError(res, 409, 'target_offline', `${resolved.label} is offline`);
+      }
+      const task = store.create({ ...input, target, kind, prompt: input.prompt ? String(input.prompt) : '', command: input.command ? String(input.command) : '' }, resolved);
+      if (resolved.online) dispatch(task, resolved.bridge);
+      return sendJson(res, 201, { task: publicSummary(task), detail: `/api/tasks/${task.id}` });
+    }
+    const match = url.pathname.match(/^\/api\/tasks\/([a-f0-9]+)(\/cancel|\/wait)?$/);
+    if (match) {
+      const task = store.get(match[1]);
+      if (!task) return sendError(res, 404, 'task_not_found', 'Task not found');
+      const sub = match[2] || '';
+      if (!sub && req.method === 'GET') return sendJson(res, 200, { task });
+      if (sub === '/cancel' && req.method === 'POST') {
+        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task });
+        const bridge = bridges.get(task.deviceId);
+        if (bridge) sendToBridge(bridge, { type: 'task.cancel', id: task.id, reason: 'user' });
+        else store.transition(task, 'cancelled', { error: 'Cancelled while bridge offline' });
+        return sendJson(res, 200, { task });
+      }
+      if (sub === '/wait' && req.method === 'GET') {
+        const timeoutMs = clampInt(url.searchParams.get('timeoutSec'), 1, 300, 60) * 1000;
+        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task });
+        await new Promise((resolve) => {
+          const finish = () => { clearTimeout(timer); store.listeners.delete(onDone); resolve(); };
+          const timer = setTimeout(finish, timeoutMs);
+          timer.unref?.();
+          const onDone = (changed) => {
+            if (changed.id === task.id && TERMINAL_STATUSES.has(changed.status)) finish();
+          };
+          store.listeners.add(onDone);
+        });
+        return sendJson(res, 200, { task: store.get(task.id) });
+      }
+    }
+    return sendError(res, 404, 'not_found', 'Endpoint not found');
+  }
+
+  function serveStatic(req, res, url) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendError(res, 405, 'method_not_allowed', 'Method not allowed');
+    }
+    const fileName = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    const allowed = new Set(['index.html', 'app.js', 'styles.css', 'lucide-subset.js']);
+    if (!allowed.has(fileName)) {
+      securityHeaders(res);
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const full = path.join(PUBLIC_DIR, fileName);
+    fs.readFile(full, (err, data) => {
+      if (err) {
+        securityHeaders(res);
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      securityHeaders(res);
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
+      if (req.method === 'HEAD') res.end();
+      else res.end(data);
+    });
+  }
+
+  server = http.createServer(async (req, res) => {
+    let url;
+    try { url = new URL(req.url, 'http://localhost'); } catch {
+      return sendError(res, 400, 'bad_url', 'Invalid URL');
+    }
+    try {
+      if (url.pathname.startsWith('/api/')) await handleApi(req, res, url);
+      else serveStatic(req, res, url);
+    } catch (error) {
+      if (!res.headersSent) sendError(res, error.statusCode || 500, 'request_error', error.message || 'Internal error');
+      else res.end();
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try { pathname = new URL(req.url, 'http://localhost').pathname; } catch {}
+    if (pathname !== '/ws/bridge') {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+
+  return {
+    server,
+    config,
+    secrets,
+    dataDir,
+    listen(port = config.port, host = config.host) {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+          server.off('error', reject);
+          resolve(server.address());
+        });
+      });
+    },
+    close() {
+      for (const timer of store.timers.values()) clearTimeout(timer);
+      clearInterval(staleInterval);
+      for (const ws of bridgeSockets.keys()) ws.terminate();
+      store.flush();
+      return new Promise((resolve) => {
+        wss.close(() => server.close(() => resolve()));
+      });
+    }
+  };
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  const control = createControlServer();
+  control.listen().then((address) => {
+    console.log(`[glcacs] listening on http://${control.config.host}:${address.port}`);
+    console.log(`[glcacs] console: ${control.config.publicBaseUrl || `http://${control.config.host}:${address.port}`}/#key=${control.secrets.consoleToken}`);
+    console.log(`[glcacs] bridge token file: ${path.join(control.dataDir, 'secrets.json')}`);
+  }).catch((error) => {
+    console.error('[glcacs] failed to start:', error);
+    process.exit(1);
+  });
+
+  const shutdown = async () => {
+    await control.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

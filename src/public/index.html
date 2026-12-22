@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>GLCACS 控制台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <i data-lucide="terminal"></i>
+      <strong>GLCACS</strong>
+      <span class="brand-sub">远程终端调度</span>
+    </div>
+    <div class="topbar-status">
+      <span id="connection-badge" class="status-pill neutral">连接中</span>
+      <button id="header-refresh" type="button" class="icon-button" title="刷新状态" aria-label="刷新状态">
+        <i data-lucide="refresh-cw"></i>
+      </button>
+      <button id="logout-button" type="button" class="icon-button" title="清除本页访问密钥" aria-label="清除本页访问密钥">
+        <i data-lucide="wifi-off"></i>
+      </button>
+    </div>
+  </header>
+  <main class="layout">
+    <aside class="left-pane">
+      <section class="pane-section" aria-labelledby="devices-heading">
+        <div class="section-heading">
+          <h2 id="devices-heading">目标设备</h2>
+          <span id="online-summary" class="muted">0 / 3 在线</span>
+        </div>
+        <div id="device-list" class="device-list" aria-label="设备列表"></div>
+      </section>
+      <section class="pane-section composer-section" aria-labelledby="compose-heading">
+        <div class="section-heading">
+          <h2 id="compose-heading">下发任务</h2>
+        </div>
+        <form id="task-form" name="taskForm" autocomplete="off">
+          <label for="target-select">目标设备</label>
+          <select id="target-select" name="target" required></select>
+          <fieldset class="mode-switch">
+            <legend>执行方式</legend>
+            <label class="segment">
+              <input type="radio" name="kind" value="agent" checked>
+              <i data-lucide="bot"></i>
+              <span>智能体任务</span>
+            </label>
+            <label class="segment">
+              <input type="radio" name="kind" value="command">
+              <i data-lucide="terminal"></i>
+              <span>终端命令</span>
+            </label>
+          </fieldset>
+          <div id="agent-field">
+            <label for="agent-select">智能体</label>
+            <select id="agent-select" name="agent"></select>
+          </div>
+          <div id="prompt-field">
+            <label for="prompt-input">任务指令</label>
+            <textarea id="prompt-input" name="prompt" rows="5" placeholder="给所选终端上的智能体下达任务"></textarea>
+          </div>
+          <div id="command-field" hidden>
+            <label for="command-input">终端命令</label>
+            <textarea id="command-input" name="command" rows="4" placeholder="要执行的 shell 命令"></textarea>
+          </div>
+          <div class="form-grid-two">
+            <div>
+              <label for="cwd-input">工作目录（可选）</label>
+              <input id="cwd-input" name="cwd" type="text" placeholder="默认目录">
+            </div>
+            <div>
+              <label for="timeout-input">超时（秒）</label>
+              <input id="timeout-input" name="timeoutSec" type="number" min="5" max="7200" value="900">
+            </div>
+          </div>
+          <button id="run-button" class="button primary full-width" type="submit">
+            <i data-lucide="play"></i>
+            <span>运行任务</span>
+          </button>
+          <p id="form-message" class="form-message" role="status"></p>
+        </form>
+      </section>
+    </aside>
+    <section class="work-pane" aria-labelledby="tasks-heading">
+      <div class="section-heading work-heading">
+        <h2 id="tasks-heading">任务队列</h2>
+        <div class="heading-actions">
+          <label class="sr-only" for="status-filter">任务状态筛选</label>
+          <select id="status-filter" name="statusFilter" class="compact-select">
+            <option value="">全部状态</option>
+            <option value="queued">排队中</option>
+            <option value="running">运行中</option>
+            <option value="succeeded">已完成</option>
+            <option value="failed">失败</option>
+            <option value="cancelled">已取消</option>
+            <option value="timeout">超时</option>
+          </select>
+        </div>
+      </div>
+      <div class="task-workspace">
+        <div id="task-list" class="task-list" aria-label="任务列表"></div>
+        <article class="task-detail" aria-labelledby="detail-title">
+          <div class="detail-toolbar">
+            <div class="detail-title-group">
+              <span id="detail-status" class="status-pill neutral">空闲</span>
+              <h3 id="detail-title">未选择任务</h3>
+            </div>
+            <div class="heading-actions">
+              <button id="cancel-button" type="button" class="icon-button danger" title="取消选中任务" aria-label="取消选中任务" hidden>
+                <i data-lucide="square"></i>
+              </button>
+              <button id="copy-id-button" type="button" class="icon-button" title="复制任务 ID" aria-label="复制任务 ID" disabled>
+                <i data-lucide="copy"></i>
+              </button>
+            </div>
+          </div>
+          <dl id="detail-meta" class="detail-meta"></dl>
+          <div id="detail-input-wrap" class="detail-block" hidden>
+            <h4 id="detail-input-label">任务内容</h4>
+            <pre id="detail-input" class="input-preview"></pre>
+          </div>
+          <div class="detail-block output-block">
+            <h4>执行输出</h4>
+            <pre id="task-output" tabindex="0">选择左侧任务或提交新任务查看结果。</pre>
+          </div>
+          <div id="detail-error" class="error-banner" role="alert" hidden></div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <div id="auth-modal" class="auth-backdrop" hidden>
+    <section class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <h2 id="auth-title">连接控制台</h2>
+      <form id="auth-form" name="authForm" autocomplete="off">
+        <label for="access-key-input">访问密钥（Access Key）</label>
+        <input id="access-key-input" name="accessKey" type="password" required autocomplete="current-password">
+        <p id="auth-error" class="form-message error-text" role="alert"></p>
+        <button type="submit" class="button primary">
+          <i data-lucide="plug-zap"></i>
+          <span>连接</span>
+        </button>
+      </form>
+    </section>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

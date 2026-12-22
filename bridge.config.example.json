@@ -1,0 +1,12 @@
+{
+  "serverUrl": "ws://127.0.0.1:18787/ws/bridge",
+  "token": "replace-with-bridge-token",
+  "deviceId": "desktop-pl0iie1",
+  "name": "Windows",
+  "aliases": ["windows", "win", "desktoppl0iie1", "desktop-pl0iie1"],
+  "defaultCwd": "E:\\agent\\GPT\\GLCACS",
+  "allowedCwdRoots": [],
+  "maxConcurrent": 3,
+  "extraPath": [],
+  "profiles": {}
+}

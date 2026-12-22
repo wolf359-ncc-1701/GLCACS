@@ -1,0 +1,231 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import WebSocket from 'ws';
+import { createControlServer } from '../src/server.js';
+import { BridgeAgent } from '../bridge/bridge.mjs';
+import { DshClient, extractAssistantText, pairDsh } from '../bridge/dsh-client.mjs';
+import { defaultProfiles } from '../bridge/bridge.mjs';
+const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43) };
+async function waitFor(predicate, timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = predicate();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+function testConfig() {
+  return {
+    host: '127.0.0.1',
+    port: 0,
+    publicBaseUrl: '',
+    maxOutputChars: 10000,
+    expectedDevices: [
+      { id: 'mac', label: 'Mac', aliases: ['mac'] },
+      { id: 'dn2101', label: 'Android', aliases: ['android', 'dn2101'] }
+    ]
+  };
+}
+test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavior', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-server-'));
+  const control = createControlServer({ dataDir: dir, config: testConfig(), secrets });
+  const address = await control.listen(0, '127.0.0.1');
+  t.after(async () => { await control.close(); });
+  const base = `http://127.0.0.1:${address.port}`;
+  const authHeaders = { Authorization: `Bearer ${secrets.consoleToken}` };
+  assert.equal((await fetch(`${base}/api/status`)).status, 401);
+  const statusAuth = await (await fetch(`${base}/api/status`, { headers: { Authorization: `Bearer ${secrets.consoleToken}` } })).json();
+  assert.ok(statusAuth.devices.every((d) => d.id && d.id === d.deviceId));
+  assert.equal((await fetch(`${base}/api/health`)).status, 200);
+  const home = await fetch(`${base}/`);
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-security-policy'), /default-src 'self'/);
+  const badWs = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const badClose = new Promise((resolve) => badWs.on('close', (code) => resolve(code)));
+  badWs.on('open', () => badWs.send(JSON.stringify({ type: 'hello', token: 'wrong', deviceId: 'evil' })));
+  assert.equal(await badClose, 4401);
+  const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const messages = [];
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    messages.push(msg);
+    if (msg.type === 'task.start') {
+      setTimeout(() => {
+        ws.send(JSON.stringify({ type: 'task.accepted', id: msg.task.id }));
+        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'first ' }));
+        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'second' }));
+        ws.send(JSON.stringify({ type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0 }));
+      }, 20);
+    }
+  });
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin',
+    profiles: [{ name: 'codex', label: 'Codex', type: 'process', available: true }]
+  })));
+  await waitFor(() => messages.some((m) => m.type === 'hello.ack'));
+  const createdRes = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'MAC', kind: 'command', command: 'echo test' })
+  });
+  assert.equal(createdRes.status, 201);
+  const created = await createdRes.json();
+  const waitedRes = await fetch(`${base}/api/tasks/${created.task.id}/wait?timeoutSec=5`, { headers: authHeaders });
+  const waited = await waitedRes.json();
+  assert.equal(waited.task.status, 'succeeded');
+  assert.equal(waited.task.output, 'first second');
+  const offline = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'dn2101', command: 'echo no' })
+  });
+  assert.equal(offline.status, 409);
+  ws.close();
+});
+test('BridgeAgent runs shell commands, custom agent profile, and enforces cwd roots', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-bridge-'));
+  const control = createControlServer({ dataDir: path.join(dir, 'data'), config: testConfig(), secrets });
+  const address = await control.listen(0, '127.0.0.1');
+  const bridge = new BridgeAgent({
+    serverUrl: `ws://127.0.0.1:${address.port}/ws/bridge`,
+    token: secrets.bridgeToken,
+    deviceId: 'mac',
+    name: 'Mac',
+    aliases: ['mac'],
+    defaultCwd: dir,
+    allowedCwdRoots: [dir],
+    defaultAgent: 'fakeagent',
+    maxConcurrent: 2,
+    profiles: {
+      fakeagent: {
+        type: 'process',
+        label: 'Fake',
+        command: process.execPath,
+        args: ['-e', 'process.stdin.on("data",d=>process.stdout.write("AGENT_REPLY:"+d.toString()))'],
+        promptMode: 'stdin'
+      },
+      dsh: null,
+      agy: null
+    }
+  });
+  bridge.start();
+  t.after(async () => { bridge.stop(); await control.close(); });
+  await waitFor(() => bridge.ws?.readyState === 1 && [...control.server.listeners('connection')].length >= 0);
+  await new Promise((r) => setTimeout(r, 150));
+  const base = `http://127.0.0.1:${address.port}`;
+  const auth = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  const run = async (body) => {
+    const res = await fetch(`${base}/api/tasks`, { method: 'POST', headers: auth, body: JSON.stringify(body) });
+    assert.equal(res.status, 201);
+    const { task } = await res.json();
+    const doneRes = await fetch(`${base}/api/tasks/${task.id}/wait?timeoutSec=15`, { headers: auth });
+    return (await doneRes.json()).task;
+  };
+  const cmd = await run({ target: 'mac', command: process.platform === 'win32' ? 'Write-Output CMD_OK' : 'printf CMD_OK' });
+  assert.equal(cmd.status, 'succeeded', cmd.error);
+  assert.match(cmd.output, /CMD_OK/);
+  const agentTask = await run({ target: 'mac', kind: 'agent', prompt: 'hello agent' });
+  assert.equal(agentTask.status, 'succeeded', agentTask.error);
+  assert.match(agentTask.output, /AGENT_REPLY:hello agent/);
+  const badCwd = await run({ target: 'mac', command: 'echo bad', cwd: os.tmpdir() === dir ? os.homedir() : os.tmpdir() });
+  assert.equal(badCwd.status, 'failed');
+  assert.match(badCwd.error || '', /outside allowed roots|Working directory/);
+  const slowCreate = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({
+      target: 'mac',
+      command: process.platform === 'win32'
+        ? 'Start-Sleep -Seconds 30'
+        : 'sleep 30',
+      timeoutSec: 60
+    })
+  });
+  const slow = (await slowCreate.json()).task;
+  await waitFor(() => bridge.active.has(slow.id));
+  await fetch(`${base}/api/tasks/${slow.id}/cancel`, { method: 'POST', headers: auth });
+  const cancelledRes = await fetch(`${base}/api/tasks/${slow.id}/wait?timeoutSec=10`, { headers: auth });
+  const cancelled = (await cancelledRes.json()).task;
+  assert.equal(cancelled.status, 'cancelled', cancelled.error);
+  bridge.scheduleReconnect(1000);
+  assert.equal(bridge.reconnectTimer.hasRef(), true, 'reconnect timer must keep bridge process alive');
+  clearTimeout(bridge.reconnectTimer);
+  bridge.reconnectTimer = null;
+});
+test('DSH client uses RPC envelope, authenticates with cookie, and extracts assistant output', async () => {
+  const originalFetch = globalThis.fetch;
+  const seenMethods = [];
+  globalThis.fetch = async (url, init = {}) => {
+    if (init.method === 'HEAD') return new Response('', { status: 200 });
+    const body = JSON.parse(init.body);
+    seenMethods.push({ method: body.method, args: body.payload.args, cookie: init.headers.cookie });
+    let value;
+    if (body.method === 'session/create') value = { sessionId: 'session-1' };
+    else if (body.method === 'session/state') value = { cursor: 0, active: false, running: false, queue: [], pendingInput: [] };
+    else if (body.method === 'session/prompt') value = { accepted: true };
+    else if (body.method === 'session/wait') {
+      value = {
+        reason: 'idle',
+        state: { cursor: 3, active: true, running: false, queue: [], pendingInput: [] },
+        output: {
+          records: [
+            { type: 'event', event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'second' }] } } } },
+            { type: 'event', event: { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first' }] } } } }
+          ],
+          truncated: false
+        }
+      };
+    } else value = { accepted: true };
+    return new Response(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  try {
+    const client = new DshClient({ baseUrl: 'http://127.0.0.1:3080', cookie: 'dsh_auth=ok' });
+    let streamed = '';
+    const result = await client.runPrompt({ prompt: 'say DSH_OK', onOutput: (s) => { streamed += s; } });
+    assert.equal(result.status, 'succeeded');
+    assert.match(result.summary, /first[\s\S]*second/);
+    assert.match(streamed, /first[\s\S]*second/);
+    assert.deepEqual(seenMethods.slice(0, 3).map((m) => m.method), ['session/create', 'session/state', 'session/prompt']);
+    assert.equal(seenMethods[2].args.request.content[0].text, 'say DSH_OK');
+    assert.match(seenMethods[0].cookie, /dsh_auth=ok/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const nested = extractAssistantText([{ event: { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'nested' }] } } } }]);
+  assert.equal(nested.text, 'nested');
+  assert.equal(nested.maxSeq, 7);
+  assert.ok(defaultProfiles().codex.args.includes('--approve-for-me'));
+  assert.ok(!defaultProfiles().codex.args.includes('--sandbox'));
+});
+test('DSH pairing persists authenticated session cookie from completed status response', async () => {
+  const originalFetch = globalThis.fetch;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-dsh-pair-'));
+  const sessionFile = path.join(dir, 'dsh-session.json');
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).endsWith('/pairing/request')) {
+      return new Response(JSON.stringify({ code: 'ABCD2345', authority: 'localhost', sourceIp: null, expiresInMs: 60_000, pollIntervalMs: 10 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).endsWith('/pairing/status')) {
+      return new Response(JSON.stringify({ status: 'completed' }), { status: 200, headers: { 'content-type': 'application/json', 'set-cookie': 'dsh_session=paired-cookie; Path=/; HttpOnly' } });
+    }
+    if (init.headers?.cookie?.includes('dsh_session=paired-cookie')) return new Response('<html>app</html>', { status: 200 });
+    return new Response('unauthorized', { status: 401 });
+  };
+  try {
+    let seenCode = '';
+    const result = await pairDsh({ baseUrl: 'http://127.0.0.1:3080', sessionFile, onCode: (code) => { seenCode = code; } });
+    assert.equal(result.ok, true);
+    assert.equal(seenCode, 'ABCD2345');
+    const saved = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    assert.match(saved.cookie, /dsh_session=paired-cookie/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
