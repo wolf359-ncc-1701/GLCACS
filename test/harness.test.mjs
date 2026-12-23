@@ -120,6 +120,34 @@ test('DshHarness supports native steer, non-blocking prompt, file upload receipt
   assert.equal(calls.find((c) => c.method === 'userQuestions/answer').args.agentId, 's1');
   await assert.rejects(() => harness.handle('dsh.rpc', { method: 'credentials/set', args: {} }), /allowed list/);
 });
+test('DshHarness follows session/list cursors and returns authoritative total, offset and hasMore', async () => {
+  const calls = [];
+  const client = {
+    rpc: async (method, args) => {
+      calls.push({ method, args });
+      if (method !== 'session/list') return {};
+      const cursor = args._request.cursor || '';
+      if (cursor === '') return { items: [{ sessionId: 's1', updatedAt: 3000 }, { sessionId: 's2', updatedAt: 2000 }], nextCursor: 'c2' };
+      if (cursor === 'c2') return { items: [{ sessionId: 's3', updatedAt: 1000 }], nextCursor: null };
+      return { items: [] };
+    },
+    ensureAuth: async () => true
+  };
+  const harness = new DshHarness({ client, ensureAuth: async () => true });
+  const first = await harness.handle('sessions.list', { limit: 2, offset: 0 });
+  assert.equal(first.total, 3);
+  assert.equal(first.items.length, 2);
+  assert.deepEqual(first.items.map((i) => i.sessionId), ['s1', 's2']);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.offset, 0);
+  assert.equal(first.pagesFetched, 2);
+  assert.deepEqual(calls.filter((c) => c.method === 'session/list').map((c) => c.args._request.cursor || ''), ['', 'c2']);
+  const second = await harness.handle('sessions.list', { limit: 2, offset: 2 });
+  assert.equal(second.total, 3);
+  assert.deepEqual(second.items.map((i) => i.sessionId), ['s3']);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.offset, 2);
+});
 test('Full bridge integration: history, file transfer, model resolution, resume, queue remove and steer', async (t) => {
   const fx = makeCodexFixture();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-harness-server-'));

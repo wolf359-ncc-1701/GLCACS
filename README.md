@@ -176,6 +176,13 @@ POST /api/tasks/<id>/cancel
 
 `POST /api/dispatch` 是 `POST /api/tasks` 的别名。审计日志写入 `data/audit.jsonl`。
 
+### 会话分页、幂等重跑与预设
+
+- `GET /api/harness/sessions` 支持 `query`、`offset`、`limit`，权威返回 `items`、`total`、`limit`、`offset`、`hasMore`。DSH 后端会自动按 cursor 拉齐全部 `session/list` 页再按 offset 切片；前端搜索输入使用 250ms 防抖并取消过期请求，下拉框提供“加载更多”并保留当前已选会话。
+- `POST /api/tasks` 可携带 `idempotencyKey`。相同 key 且相同任务参数重复提交时返回原任务并标记 `deduplicated: true`，不会再次派发；相同 key 但参数不同返回 `409 idempotency_conflict`。
+- 历史任务操作：“复用参数”只回填表单；“一键重跑”会创建新任务，终端命令重跑先二次确认，并携带新幂等键。
+- 预设接口：`GET /api/presets`、`POST /api/presets`、`DELETE /api/presets/:id`，持久化到 `data/presets.json`。仅保存名称、目标设备、智能体、会话、模型/提供方/推理强度、模式、工作目录和超时；服务端忽略并禁止落盘附件、prompt、command、token 等字段。
+
 ### 任务结果契约
 
 任务详情和任务完成事件统一包含以下字段：

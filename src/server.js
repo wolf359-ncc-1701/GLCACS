@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { FileStore } from './files.js';
 import { HarnessService } from './harness.js';
+import { PresetStore } from './presets.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
@@ -91,6 +92,7 @@ class TaskStore {
     this.listeners = new Set();
     this.persistTimer = null;
     this.timers = new Map();
+    this.idempotency = new Map();
     this.file = path.join(dataDir, 'tasks.json');
     this.auditFile = path.join(dataDir, 'audit.jsonl');
     try {
@@ -107,6 +109,7 @@ class TaskStore {
           task.finishedAt = new Date().toISOString();
         }
         this.tasks.set(task.id, task);
+        if (task.idempotencyKey) this.idempotency.set(task.idempotencyKey, task);
       }
     } catch {}
   }
@@ -120,6 +123,10 @@ class TaskStore {
 
   get(id) {
     return this.tasks.get(id);
+  }
+
+  findByIdempotencyKey(key) {
+    return key ? this.idempotency.get(key) || null : null;
   }
 
   create(input, deviceInfo) {
@@ -157,9 +164,12 @@ class TaskStore {
       resultMeta: null,
       finalAnswer: '',
       finalAnswerSource: 'none',
-      finalAnswerMeta: { reason: 'not_completed' }
+      finalAnswerMeta: { reason: 'not_completed' },
+      idempotencyKey: input.idempotencyKey || null,
+      idempotencyFingerprint: input.idempotencyFingerprint || null
     };
     this.tasks.set(id, task);
+    if (task.idempotencyKey) this.idempotency.set(task.idempotencyKey, task);
     this.prune();
     this.audit('created', task);
     this.persistSoon();
@@ -212,6 +222,7 @@ class TaskStore {
     for (const old of ordered.slice(500)) {
       if (TERMINAL_STATUSES.has(old.status)) {
         this.tasks.delete(old.id);
+        if (old.idempotencyKey) this.idempotency.delete(old.idempotencyKey);
         this.clearTimer(old.id);
       }
     }
@@ -364,10 +375,41 @@ export function createControlServer(options = {}) {
     if (kind === 'agent' && !String(input.prompt || '').trim() && !(input.files || []).length) {
       throw Object.assign(new Error('prompt or files is required for agent tasks'), { statusCode: 400, code: 'prompt_required' });
     }
+    const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
+    const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
+      target, kind,
+      agent: input.agent || '',
+      prompt: input.prompt ? String(input.prompt) : '',
+      command: input.command ? String(input.command) : '',
+      cwd: input.cwd || '',
+      sessionId: input.sessionId || '',
+      sessionTitle: input.sessionTitle || '',
+      model: input.model || '',
+      modelProvider: input.modelProvider || '',
+      reasoningEffort: input.reasoningEffort || '',
+      mode: input.mode || input.deliveryMode || 'queue',
+      timeoutSec: clampInt(input.timeoutSec, 5, 7200, kind === 'agent' ? 900 : 120),
+      files: (Array.isArray(input.files) ? input.files : []).map((f) => typeof f === 'string' ? f : f?.fileId || '')
+    })).digest('hex');
+    if (idemKey) {
+      const existing = store.findByIdempotencyKey(idemKey);
+      if (existing) {
+        if (existing.idempotencyFingerprint && existing.idempotencyFingerprint !== fingerprint) {
+          throw Object.assign(new Error('Idempotency key reused with different task parameters'), { statusCode: 409, code: 'idempotency_conflict' });
+        }
+        return existing;
+      }
+    }
     const resolved = resolveTarget(target);
     if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
     if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
-    const task = store.create({ ...input, target, kind, prompt: input.prompt ? String(input.prompt) : '', command: input.command ? String(input.command) : '' }, resolved);
+    const task = store.create({
+      ...input, target, kind,
+      prompt: input.prompt ? String(input.prompt) : '',
+      command: input.command ? String(input.command) : '',
+      idempotencyKey: idemKey,
+      idempotencyFingerprint: fingerprint
+    }, resolved);
     if (resolved.online) dispatch(task, resolved.bridge);
     return task;
   }
@@ -544,6 +586,7 @@ export function createControlServer(options = {}) {
   }
 
   const files = new FileStore(dataDir);
+  const presets = new PresetStore(dataDir);
   const harnessService = new HarnessService({
     files,
     requireAuth,
@@ -604,6 +647,21 @@ export function createControlServer(options = {}) {
     if (req.method === 'GET' && url.pathname === '/api/status') {
       return sendJson(res, 200, deviceStatus());
     }
+    if (req.method === 'GET' && url.pathname === '/api/presets') {
+      return sendJson(res, 200, { presets: presets.list() });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/presets') {
+      const input = await readJsonBody(req);
+      const resolved = resolveTarget(String(input.target || '').trim());
+      if (!resolved) return sendError(res, 404, 'unknown_target', `Unknown target: ${input.target || ''}`);
+      const result = presets.save({ ...input, target: resolved.id });
+      return sendJson(res, result.updated ? 200 : 201, result);
+    }
+    const presetMatch = url.pathname.match(/^\/api\/presets\/([a-f0-9]{16})$/);
+    if (presetMatch && req.method === 'DELETE') {
+      if (!presets.delete(presetMatch[1])) return sendError(res, 404, 'preset_not_found', 'Preset not found');
+      return sendJson(res, 200, { ok: true, id: presetMatch[1] });
+    }
     if (req.method === 'GET' && url.pathname === '/api/tasks') {
       return sendJson(res, 200, {
         tasks: store.list({
@@ -615,8 +673,10 @@ export function createControlServer(options = {}) {
     }
     if (req.method === 'POST' && (url.pathname === '/api/tasks' || url.pathname === '/api/dispatch')) {
       const input = await readJsonBody(req);
+      const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
+      const existingBefore = idemKey ? store.findByIdempotencyKey(idemKey) : null;
       const task = createAndDispatch(input);
-      return sendJson(res, 201, { task: publicSummary(task), detail: `/api/tasks/${task.id}` });
+      return sendJson(res, 201, { task: publicSummary(task), detail: `/api/tasks/${task.id}`, deduplicated: Boolean(existingBefore && existingBefore.id === task.id) });
     }
     const match = url.pathname.match(/^\/api\/tasks\/([a-f0-9]+)(\/cancel|\/wait)?$/);
     if (match) {

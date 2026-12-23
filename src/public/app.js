@@ -28,7 +28,18 @@ const state = {
   watchTaskId: null,
   historyPollRounds: 0,
   renderedTaskId: null,
-  finalAnswerCopiedTimer: null
+  finalAnswerCopiedTimer: null,
+  sessionsTotal: 0,
+  sessionsHasMore: false,
+  sessionsLoading: false,
+  sessionSearchController: null,
+  sessionSearchSeq: 0,
+  lastSessionSelection: '__new__',
+  sessionDebounceTimer: null,
+  presets: [],
+  presetsLoaded: false,
+  reusedFiles: [],
+  rerunInFlight: new Set()
 };
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -181,9 +192,10 @@ function renderTaskList() {
   }
   for (const task of state.tasks) {
     const preview = task.kind === 'command' ? task.command : (task.prompt || '');
+    const selected = task.id === state.selectedId;
     const row = el('button', {
       type: 'button',
-      class: `task-row${task.id === state.selectedId ? ' selected' : ''}`,
+      class: `task-row${selected ? ' selected' : ''}`,
       'data-task-id': task.id
     }, [
       el('div', { class: 'task-row-top' }, [
@@ -194,7 +206,31 @@ function renderTaskList() {
       el('div', { class: 'task-time', text: `${task.kind === 'command' ? '命令' : (task.agent || 'agent')} · ${formatTime(task.createdAt)}` })
     ]);
     row.addEventListener('click', () => selectTask(task.id));
-    list.append(row);
+    const reuseButton = el('button', {
+      type: 'button', class: 'task-action', 'data-action': 'reuse',
+      'aria-label': `复用任务 ${task.id} 参数`, text: '复用参数'
+    });
+    reuseButton.addEventListener('click', (event) => {
+      event.stopPropagation();
+      reuseTask(task.id).catch((error) => {
+        $('form-message').className = 'form-message error-text';
+        $('form-message').textContent = `复用失败：${error.message}`;
+      });
+    });
+    const rerunButton = el('button', {
+      type: 'button', class: 'task-action', 'data-action': 'rerun',
+      'aria-label': `一键重跑任务 ${task.id}`, text: '一键重跑',
+      ...(state.rerunInFlight.has(task.id) ? { disabled: 'disabled' } : {})
+    });
+    rerunButton.addEventListener('click', (event) => {
+      event.stopPropagation();
+      rerunTask(task.id, rerunButton);
+    });
+    const item = el('div', { class: `task-list-item${selected ? ' selected' : ''}` }, [
+      row,
+      el('div', { class: 'task-row-actions' }, [reuseButton, rerunButton])
+    ]);
+    list.append(item);
   }
 }
 function renderDetail() {
@@ -325,29 +361,76 @@ function ensureSessionOption(sessionId, title = '') {
   let option = [...select.options].find((o) => o.value === sessionId);
   if (!option) {
     option = el('option', { value: sessionId, text: `${title || sessionId.slice(0, 12)} · ${sessionId.slice(0, 8)}` });
-    select.append(option);
+    const loadMore = [...select.options].find((o) => o.value === '__load_more__');
+    if (loadMore) select.insertBefore(option, loadMore);
+    else select.append(option);
   }
 }
-async function loadSessions() {
+function renderSessionOptions(selectedValue, selectedText = '') {
+  const select = $('session-select');
+  select.replaceChildren(el('option', { value: '__new__', text: '新建对话（默认）' }));
+  for (const item of state.sessions) {
+    const shortId = String(item.sessionId || '').slice(0, 8);
+    const flags = item.running ? ' [运行中]' : '';
+    select.append(el('option', { value: item.sessionId, text: `${item.title || shortId}${flags} · ${shortId}` }));
+  }
+  const keep = selectedValue && selectedValue !== '__new__' && !state.sessions.some((s) => s.sessionId === selectedValue);
+  if (keep) {
+    select.append(el('option', {
+      value: selectedValue,
+      text: `${selectedText || selectedValue}${selectedText ? '（当前）' : ''}`
+    }));
+  }
+  if (state.sessionsHasMore) {
+    select.append(el('option', {
+      value: '__load_more__',
+      text: `加载更多（已显示 ${state.sessions.length} / 共 ${state.sessionsTotal}）`
+    }));
+  }
+  if ([...select.options].some((o) => o.value === selectedValue)) select.value = selectedValue;
+  else select.value = '__new__';
+}
+async function loadSessions({ append = false } = {}) {
   const target = $('target-select').value;
   if (!target) return;
   const agent = currentAgentName();
   const query = $('session-search-input').value.trim();
   const select = $('session-select');
-  const previous = select.value || '__new__';
+  if (append && (state.sessionsLoading || !state.sessionsHasMore)) return;
+  const previous = select.value && select.value !== '__load_more__' ? select.value : state.lastSessionSelection || '__new__';
+  const previousText = select.selectedOptions[0]?.textContent || '';
+  if (state.sessionSearchController) state.sessionSearchController.abort();
+  const controller = new AbortController();
+  state.sessionSearchController = controller;
+  const seq = ++state.sessionSearchSeq;
+  const offset = append ? state.sessions.length : 0;
+  const limit = 50;
+  state.sessionsLoading = true;
+  $('session-count-label').textContent = append ? '正在加载更多历史对话…' : '正在检索历史对话…';
   try {
-    const data = await api(`/api/harness/sessions?target=${encodeURIComponent(target)}&agent=${encodeURIComponent(agent)}&query=${encodeURIComponent(query)}&limit=80`);
-    state.sessions = data.items || [];
-    select.replaceChildren(el('option', { value: '__new__', text: '新建对话（默认）' }));
-    for (const item of state.sessions) {
-      const shortId = String(item.sessionId || '').slice(0, 8);
-      const flags = item.running ? ' [运行中]' : '';
-      select.append(el('option', { value: item.sessionId, text: `${item.title || shortId}${flags} · ${shortId}` }));
+    const data = await api(`/api/harness/sessions?target=${encodeURIComponent(target)}&agent=${encodeURIComponent(agent)}&query=${encodeURIComponent(query)}&limit=${limit}&offset=${offset}`, { signal: controller.signal });
+    if (seq !== state.sessionSearchSeq) return;
+    const incoming = Array.isArray(data.items) ? data.items : [];
+    if (append) {
+      const known = new Set(state.sessions.map((s) => s.sessionId));
+      state.sessions = [...state.sessions, ...incoming.filter((s) => !known.has(s.sessionId))];
+    } else {
+      state.sessions = incoming;
     }
-    if ([...select.options].some((o) => o.value === previous)) select.value = previous;
-    $('session-count-label').textContent = `共匹配 ${data.total ?? state.sessions.length} 个历史对话${query ? `（关键词：${query}）` : ''}`;
+    state.sessionsTotal = Number.isFinite(Number(data.total)) ? Number(data.total) : state.sessions.length;
+    state.sessionsHasMore = Boolean(data.hasMore);
+    state.lastSessionSelection = previous;
+    renderSessionOptions(previous, previousText.replace(/ · [a-f0-9]{8}.*$/i, ''));
+    const shown = state.sessions.length;
+    $('session-count-label').textContent = `共匹配 ${state.sessionsTotal} 个历史对话（已显示 ${shown}${state.sessionsHasMore ? '，可加载更多' : ''}${query ? `，关键词：${query}` : ''}）`;
   } catch (error) {
+    if (error.name === 'AbortError' || seq !== state.sessionSearchSeq) return;
     $('session-count-label').textContent = `历史对话未加载：${error.message}`;
+  } finally {
+    if (seq === state.sessionSearchSeq) {
+      state.sessionsLoading = false;
+      if (state.sessionSearchController === controller) state.sessionSearchController = null;
+    }
   }
 }
 async function loadModels() {
@@ -387,6 +470,158 @@ async function ensureContextLoaded(force = false) {
   state.contextLoading = true;
   state.contextKey = key;
   try { await Promise.allSettled([loadSessions(), loadModels(), loadPermissions()]); } finally { state.contextLoading = false; }
+}
+async function loadPresets(selectedId = '') {
+  try {
+    const data = await api('/api/presets');
+    state.presets = data.presets || [];
+    state.presetsLoaded = true;
+    const select = $('preset-select');
+    const previous = selectedId || select.value;
+    select.replaceChildren(el('option', { value: '', text: state.presets.length ? '选择预设' : '暂无预设' }));
+    for (const preset of state.presets) {
+      const sessionLabel = preset.sessionTitle || (preset.sessionId ? preset.sessionId.slice(0, 8) : '新对话');
+      const summary = [preset.target, preset.agent || 'agent', sessionLabel, preset.model || '默认模型', preset.mode === 'steer' ? '插队' : '排队'].join(' / ');
+      select.append(el('option', { value: preset.id, text: `${preset.name} · ${summary}` }));
+    }
+    if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+  } catch {}
+}
+function newIdempotencyKey() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+function applyKindUi(kind, { resetTimeout = true } = {}) {
+  state.kind = kind === 'command' ? 'command' : 'agent';
+  for (const radio of document.querySelectorAll('input[name="kind"]')) radio.checked = radio.value === state.kind;
+  $('agent-field').hidden = state.kind !== 'agent';
+  $('session-controls').hidden = state.kind !== 'agent';
+  $('prompt-field').hidden = state.kind !== 'agent';
+  $('command-field').hidden = state.kind !== 'command';
+  if (resetTimeout) $('timeout-input').value = state.kind === 'agent' ? '900' : '120';
+  $('run-button').querySelector('span').textContent = state.kind === 'command' ? '运行命令' : '发送 / 运行消息';
+  if (state.kind === 'command') {
+    state.reusedFiles = [];
+    $('files-input').value = '';
+    renderFileSummary();
+  }
+}
+function renderFileSummary() {
+  const selected = [...$('files-input').files];
+  const reused = state.reusedFiles || [];
+  const parts = [];
+  if (selected.length) parts.push(`新选择 ${selected.length} 个文件：${selected.slice(0, 3).map((f) => f.name).join('、')}${selected.length > 3 ? '…' : ''}`);
+  if (reused.length) parts.push(`沿用历史附件 ${reused.length} 个：${reused.slice(0, 3).map((f) => f.name || f.fileId).join('、')}${reused.length > 3 ? '…' : ''}`);
+  $('file-summary').textContent = parts.join('；');
+}
+async function applyParamsToForm(params, { preservePrompt = false, clearAttachments = false, message = '' } = {}) {
+  const kind = params.kind === 'command' ? 'command' : 'agent';
+  applyKindUi(kind, { resetTimeout: false });
+  let target = params.target || params.deviceId || $('target-select').value;
+  const device = state.status.devices.find((d) => d.id === target || (d.aliases || []).includes(target));
+  if (device) target = device.id;
+  if (![...$('target-select').options].some((o) => o.value === target)) {
+    $('target-select').append(el('option', { value: target, text: target }));
+  }
+  $('target-select').value = target;
+  renderDevices();
+  syncAgentOptions(params.agent || '');
+  updateCwdPlaceholder();
+  state.contextKey = '';
+  await ensureContextLoaded(true);
+  syncAgentOptions(params.agent || '');
+  if (Object.hasOwn(params, 'cwd')) $('cwd-input').value = params.cwd || '';
+  if (params.timeoutSec) $('timeout-input').value = params.timeoutSec;
+  if (kind === 'command') {
+    if (Object.hasOwn(params, 'command')) $('command-input').value = params.command || '';
+    state.reusedFiles = [];
+    $('files-input').value = '';
+    renderFileSummary();
+  } else {
+    if (!preservePrompt && Object.hasOwn(params, 'prompt')) $('prompt-input').value = params.prompt || '';
+    if (params.mode) $('delivery-mode-select').value = params.mode === 'steer' ? 'steer' : 'queue';
+    if (Object.hasOwn(params, 'model')) {
+      const model = params.model || '';
+      if (model && [...$('model-select').options].some((o) => o.value === model)) {
+        $('model-select').value = model;
+        $('model-custom-input').value = '';
+      } else {
+        $('model-select').value = '';
+        $('model-custom-input').value = model;
+      }
+    }
+    if (Object.hasOwn(params, 'modelProvider')) $('provider-input').value = params.modelProvider || '';
+    if (params.sessionId && params.sessionId !== '__new__') {
+      const found = state.sessions.find((s) => s.sessionId === params.sessionId);
+      ensureSessionOption(params.sessionId, params.sessionTitle || found?.title || '当前选择');
+      $('session-select').value = params.sessionId;
+      state.lastSessionSelection = params.sessionId;
+      $('session-title-input').value = '';
+    } else if (params.sessionTitle) {
+      $('session-select').value = '__new__';
+      state.lastSessionSelection = '__new__';
+      $('session-title-input').value = params.sessionTitle;
+    } else {
+      $('session-select').value = '__new__';
+      state.lastSessionSelection = '__new__';
+      $('session-title-input').value = '';
+    }
+    if (!clearAttachments && Object.hasOwn(params, 'files') && Array.isArray(params.files)) state.reusedFiles = [...params.files];
+    else state.reusedFiles = [];
+    $('files-input').value = '';
+    renderFileSummary();
+  }
+  if (message) {
+    $('form-message').className = 'form-message';
+    $('form-message').textContent = message;
+  }
+}
+async function reuseTask(taskId) {
+  const { task } = await api(`/api/tasks/${taskId}`);
+  await applyParamsToForm(task, { message: `已复用任务 ${taskId} 的参数（尚未执行）。` });
+}
+async function rerunTask(taskId, button = null) {
+  if (state.rerunInFlight.has(taskId)) return;
+  const formMessage = $('form-message');
+  try {
+    const { task } = await api(`/api/tasks/${taskId}`);
+    const kind = task.kind === 'command' || (!task.kind && task.command) ? 'command' : 'agent';
+    if (kind === 'command') {
+      const commandPreview = String(task.command || '').slice(0, 180);
+      if (!window.confirm(`即将重新执行终端命令，可能产生重复副作用。\n\n${commandPreview}\n\n确认继续？`)) return;
+    }
+    state.rerunInFlight.add(taskId);
+    if (button) button.disabled = true;
+    const payload = {
+      target: task.deviceId || task.target,
+      kind,
+      agent: kind === 'command' ? undefined : (task.agent || undefined),
+      prompt: kind === 'command' ? undefined : (task.prompt || ''),
+      command: kind === 'command' ? (task.command || '') : undefined,
+      cwd: task.cwd || undefined,
+      timeoutSec: task.timeoutSec || undefined,
+      sessionId: kind === 'command' ? undefined : (task.sessionId || undefined),
+      sessionTitle: kind === 'command' ? undefined : (task.sessionTitle || undefined),
+      model: task.model || undefined,
+      modelProvider: task.modelProvider || undefined,
+      reasoningEffort: task.reasoningEffort || undefined,
+      mode: task.mode || 'queue',
+      files: kind === 'command' ? undefined : (Array.isArray(task.files) ? task.files : []),
+      idempotencyKey: newIdempotencyKey()
+    };
+    const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+    formMessage.className = 'form-message';
+    formMessage.textContent = `重跑任务已提交，任务 ID：${data.task.id}${data.deduplicated ? '（幂等命中，未重复执行）' : ''}`;
+    setRightView('task');
+    await refreshTasks();
+    await selectTask(data.task.id);
+  } catch (error) {
+    formMessage.className = 'form-message error-text';
+    formMessage.textContent = `重跑失败：${error.message}`;
+  } finally {
+    state.rerunInFlight.delete(taskId);
+    if (button) button.disabled = false;
+  }
 }
 function renderHistory(data, append = false) {
   state.historySessionId = data.sessionId || data.session?.sessionId || state.historySessionId;
@@ -520,6 +755,7 @@ async function refreshSelectedTask() {
     if (ext) {
       ensureSessionOption(ext, data.task.prompt.slice(0, 40));
       $('session-select').value = ext;
+      state.lastSessionSelection = ext;
       $('session-title-input').value = '';
     }
     $('form-message').textContent = data.task.status === 'succeeded'
@@ -540,6 +776,7 @@ async function refreshAll() {
     await refreshStatus();
     await refreshTasks();
     await ensureContextLoaded(false);
+    if (!state.presetsLoaded) await loadPresets();
   } catch (error) {
     if (error.message !== 'Unauthorized') $('connection-badge').textContent = '连接异常';
   } finally {
@@ -548,37 +785,66 @@ async function refreshAll() {
 }
 for (const radio of document.querySelectorAll('input[name="kind"]')) {
   radio.addEventListener('change', (event) => {
-    state.kind = event.target.value;
-    $('agent-field').hidden = state.kind !== 'agent';
-    $('session-controls').hidden = state.kind !== 'agent';
-    $('prompt-field').hidden = state.kind !== 'agent';
-    $('command-field').hidden = state.kind !== 'command';
-    $('timeout-input').value = state.kind === 'agent' ? '900' : '120';
-    $('run-button').querySelector('span').textContent = state.kind === 'command' ? '运行命令' : '发送 / 运行消息';
+    applyKindUi(event.target.value);
   });
 }
 $('target-select').addEventListener('change', () => {
   renderDevices();
   syncAgentOptions();
   updateCwdPlaceholder();
+  if (state.sessionDebounceTimer) clearTimeout(state.sessionDebounceTimer);
+  $('session-search-input').value = '';
+  state.sessions = [];
+  state.sessionsTotal = 0;
+  state.sessionsHasMore = false;
+  state.lastSessionSelection = '__new__';
+  state.contextKey = '';
+  $('session-select').replaceChildren(el('option', { value: '__new__', text: '新建对话（默认）' }));
   $('session-select').value = '__new__';
   $('session-title-input').value = '';
   ensureContextLoaded(true);
 });
 $('agent-select').addEventListener('change', () => {
+  if (state.sessionDebounceTimer) clearTimeout(state.sessionDebounceTimer);
+  $('session-search-input').value = '';
+  state.sessions = [];
+  state.sessionsTotal = 0;
+  state.sessionsHasMore = false;
+  state.lastSessionSelection = '__new__';
+  state.contextKey = '';
+  $('session-select').replaceChildren(el('option', { value: '__new__', text: '新建对话（默认）' }));
   $('session-select').value = '__new__';
   ensureContextLoaded(true);
 });
 $('tab-task-detail').addEventListener('click', () => setRightView('task'));
 $('tab-session-history').addEventListener('click', () => setRightView('session-history'));
-$('refresh-sessions-button').addEventListener('click', () => ensureContextLoaded(true));
+$('refresh-sessions-button').addEventListener('click', () => loadSessions());
 $('load-models-button').addEventListener('click', () => loadModels());
 $('search-sessions-button').addEventListener('click', () => loadSessions());
 $('session-search-input').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter') { event.preventDefault(); loadSessions(); }
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    if (state.sessionDebounceTimer) clearTimeout(state.sessionDebounceTimer);
+    loadSessions();
+  }
+});
+$('session-search-input').addEventListener('input', () => {
+  if (state.sessionDebounceTimer) clearTimeout(state.sessionDebounceTimer);
+  state.sessionDebounceTimer = setTimeout(() => {
+    state.sessionDebounceTimer = null;
+    loadSessions();
+  }, 250);
 });
 $('session-select').addEventListener('change', () => {
-  if ($('session-select').value !== '__new__') {
+  const select = $('session-select');
+  if (select.value === '__load_more__') {
+    const fallback = state.lastSessionSelection || '__new__';
+    select.value = [...select.options].some((o) => o.value === fallback) ? fallback : '__new__';
+    loadSessions({ append: true });
+    return;
+  }
+  state.lastSessionSelection = select.value;
+  if (select.value !== '__new__') {
     $('session-title-input').value = '';
     loadSessionHistory({ switchView: true }).catch((error) => { $('history-status').textContent = `加载失败：${error.message}`; });
   }
@@ -604,7 +870,61 @@ $('cancel-session-button').addEventListener('click', async () => {
 });
 $('files-input').addEventListener('change', () => {
   const files = [...$('files-input').files];
-  $('file-summary').textContent = files.length ? `已选择 ${files.length} 个文件：${files.slice(0, 3).map((f) => f.name).join('、')}${files.length > 3 ? '…' : ''}` : '';
+  if (files.length) state.reusedFiles = [];
+  renderFileSummary();
+});
+$('refresh-presets-button').addEventListener('click', () => loadPresets($('preset-select').value));
+$('save-preset-button').addEventListener('click', async () => {
+  const name = $('preset-name-input').value.trim();
+  if (!name) { $('form-message').className = 'form-message error-text'; $('form-message').textContent = '请填写预设名称'; return; }
+  const selectedVal = $('session-select').value;
+  const payload = {
+    name,
+    target: $('target-select').value,
+    kind: 'agent',
+    agent: currentAgentName(),
+    sessionId: selectedVal && selectedVal !== '__new__' && selectedVal !== '__load_more__' ? selectedVal : '',
+    sessionTitle: selectedVal === '__new__' ? $('session-title-input').value.trim() : '',
+    model: $('model-custom-input').value.trim() || $('model-select').value,
+    modelProvider: $('provider-input').value.trim(),
+    mode: $('delivery-mode-select').value,
+    cwd: $('cwd-input').value.trim(),
+    timeoutSec: Number($('timeout-input').value) || 900
+  };
+  try {
+    const data = await api('/api/presets', { method: 'POST', body: JSON.stringify(payload) });
+    $('preset-name-input').value = '';
+    await loadPresets(data.preset.id);
+    $('preset-select').value = data.preset.id;
+    $('form-message').className = 'form-message';
+    $('form-message').textContent = `${data.updated ? '已更新' : '已保存'}预设“${data.preset.name}”（不含附件和密钥）。`;
+  } catch (error) {
+    $('form-message').className = 'form-message error-text';
+    $('form-message').textContent = `保存预设失败：${error.message}`;
+  }
+});
+$('apply-preset-button').addEventListener('click', async () => {
+  const preset = state.presets.find((p) => p.id === $('preset-select').value);
+  if (!preset) { $('form-message').textContent = '请先选择一个预设'; return; }
+  try {
+    await applyParamsToForm(preset, { preservePrompt: true, clearAttachments: true, message: `已应用预设“${preset.name}”（尚未执行，未附带文件）。` });
+  } catch (error) {
+    $('form-message').className = 'form-message error-text';
+    $('form-message').textContent = `应用预设失败：${error.message}`;
+  }
+});
+$('delete-preset-button').addEventListener('click', async () => {
+  const preset = state.presets.find((p) => p.id === $('preset-select').value);
+  if (!preset) { $('form-message').textContent = '请先选择要删除的预设'; return; }
+  if (!window.confirm(`确认删除预设“${preset.name}”？`)) return;
+  try {
+    await api(`/api/presets/${preset.id}`, { method: 'DELETE' });
+    await loadPresets('');
+    $('form-message').textContent = `已删除预设“${preset.name}”。`;
+  } catch (error) {
+    $('form-message').className = 'form-message error-text';
+    $('form-message').textContent = `删除预设失败：${error.message}`;
+  }
 });
 $('apply-permission-button').addEventListener('click', async () => {
   const sid = $('session-select').value !== '__new__' ? $('session-select').value : state.historySessionId;
@@ -644,7 +964,12 @@ $('task-form').addEventListener('submit', async (event) => {
   $('run-button').disabled = true;
   try {
     if (state.kind === 'command') {
-      const payload = { target: $('target-select').value, kind: 'command', command: $('command-input').value, cwd: $('cwd-input').value.trim() || undefined, timeoutSec: Number($('timeout-input').value) || undefined };
+      const payload = {
+        target: $('target-select').value, kind: 'command', command: $('command-input').value,
+        cwd: $('cwd-input').value.trim() || undefined,
+        timeoutSec: Number($('timeout-input').value) || undefined,
+        idempotencyKey: newIdempotencyKey()
+      };
       const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
       formMessage.textContent = `命令已提交，任务 ID：${data.task.id}`;
       $('command-input').value = '';
@@ -653,7 +978,7 @@ $('task-form').addEventListener('submit', async (event) => {
       await selectTask(data.task.id);
       return;
     }
-    const fileIds = [];
+    const fileIds = (state.reusedFiles || []).map((f) => f.fileId).filter(Boolean);
     const selectedFiles = [...$('files-input').files];
     if (selectedFiles.length) {
       const fd = new FormData();
@@ -679,7 +1004,8 @@ $('task-form').addEventListener('submit', async (event) => {
     const data = await api('/api/harness/messages', { method: 'POST', body: JSON.stringify(body) });
     $('prompt-input').value = '';
     $('files-input').value = '';
-    $('file-summary').textContent = '';
+    state.reusedFiles = [];
+    renderFileSummary();
     if (data.taskId) {
       state.watchTaskId = data.taskId;
       formMessage.textContent = `已提交（${data.mode === 'steer' ? '插队' : '排队'}），任务 ID：${data.taskId}。完成后会自动选中对应会话。`;
@@ -689,7 +1015,10 @@ $('task-form').addEventListener('submit', async (event) => {
     } else {
       const sid = data.sessionId || sessionId;
       ensureSessionOption(sid, `DSH 会话 ${String(sid).slice(0, 8)}`);
-      if (sid) $('session-select').value = sid;
+      if (sid) {
+        $('session-select').value = sid;
+        state.lastSessionSelection = sid;
+      }
       $('session-title-input').value = '';
       formMessage.textContent = `已发送到 DSH 会话（${data.mode || body.mode}）${sid ? `：${sid}` : ''}，右侧自动刷新回复。`;
       setRightView('session-history');

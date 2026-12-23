@@ -164,8 +164,19 @@ export class DshHarness {
     await this.ensureAuth();
     switch (action) {
       case 'sessions.list': {
-        const listValue = await this.client.rpc('session/list', { _request: payload.cursor ? { cursor: payload.cursor } : {} });
-        const rawItems = Array.isArray(listValue) ? listValue : (listValue?.items || []);
+        const rawMap = new Map();
+        let cursor = payload.cursor || '';
+        let pagesFetched = 0;
+        while (pagesFetched < 50 && rawMap.size < 10_000) {
+          const listValue = await this.client.rpc('session/list', { _request: cursor ? { cursor } : {} });
+          const batch = Array.isArray(listValue) ? listValue : (listValue?.items || []);
+          for (const s of batch) if (s?.sessionId) rawMap.set(s.sessionId, s);
+          pagesFetched += 1;
+          const next = !Array.isArray(listValue) && listValue ? (listValue.nextCursor || listValue.cursor || '') : '';
+          if (!next || next === cursor || batch.length === 0) break;
+          cursor = next;
+        }
+        const rawItems = [...rawMap.values()];
         let items = rawItems.map((s) => this.normalizeSummary(s));
         const q = String(payload.query || '').trim().toLowerCase();
         if (q) {
@@ -182,7 +193,9 @@ export class DshHarness {
           for (const item of items) if (searchHits.has(item.sessionId)) item.snippet = searchHits.get(item.sessionId);
         }
         const limit = Math.min(200, Math.max(1, Number(payload.limit) || 60));
-        return { items: items.slice(0, limit), total: items.length, limit, hasMore: items.length > limit };
+        const offset = Math.max(0, Number(payload.offset) || 0);
+        const page = items.slice(offset, offset + limit);
+        return { items: page, total: items.length, limit, offset, hasMore: offset + page.length < items.length, pagesFetched };
       }
       case 'sessions.history': {
         const sessionId = payload.sessionId;

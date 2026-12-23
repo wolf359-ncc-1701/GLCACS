@@ -129,6 +129,23 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   assert.equal(noSource.finalAnswer, '');
   assert.equal(noSource.finalAnswerSource, 'none');
   assert.equal(noSource.finalAnswerMeta.reason, 'missing_source');
+  const idemBody = { target: 'mac', kind: 'command', command: 'echo idem', idempotencyKey: 'idem-key-1' };
+  const idem1 = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(idemBody)
+  })).json();
+  const idem2 = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(idemBody)
+  })).json();
+  assert.equal(idem2.task.id, idem1.task.id);
+  assert.equal(idem1.deduplicated, false);
+  assert.equal(idem2.deduplicated, true);
+  assert.equal(messages.filter((m) => m.type === 'task.start' && m.task.command === 'echo idem').length, 1);
+  const idemConflict = await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...idemBody, command: 'echo different' })
+  });
+  assert.equal(idemConflict.status, 409);
+  assert.equal((await idemConflict.json()).error.code, 'idempotency_conflict');
   const offline = await fetch(`${base}/api/tasks`, {
     method: 'POST',
     headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -290,5 +307,56 @@ test('DSH pairing persists authenticated session cookie from completed status re
     assert.match(saved.cookie, /dsh_session=paired-cookie/);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+test('presets persist server-side and never store files, prompts, commands or secrets', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-presets-'));
+  let control = createControlServer({ dataDir: dir, config: testConfig(), secrets });
+  let address = await control.listen(0, '127.0.0.1');
+  const h = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  try {
+    let base = `http://127.0.0.1:${address.port}`;
+    assert.equal((await fetch(`${base}/api/presets`)).status, 401);
+    const createdRes = await fetch(`${base}/api/presets`, {
+      method: 'POST', headers: h,
+      body: JSON.stringify({
+        name: '云运动组合', target: 'android', kind: 'agent', agent: 'dsh',
+        sessionId: 'session-1', sessionTitle: '云运动', model: 'deepseek',
+        modelProvider: 'ds', mode: 'steer', cwd: '/root', timeoutSec: 600,
+        prompt: 'DO_NOT_STORE_PROMPT', command: 'DO_NOT_STORE_COMMAND',
+        files: [{ fileId: 'file-secret', name: 'secret.txt' }], token: 'DO_NOT_STORE_TOKEN'
+      })
+    });
+    assert.equal(createdRes.status, 201);
+    const created = await createdRes.json();
+    assert.equal(created.preset.target, 'dn2101');
+    assert.equal(created.preset.files, undefined);
+    assert.equal(created.preset.prompt, undefined);
+    assert.equal(created.preset.command, undefined);
+    assert.equal(created.preset.token, undefined);
+    const rawFile = fs.readFileSync(path.join(dir, 'presets.json'), 'utf8');
+    assert.doesNotMatch(rawFile, /DO_NOT_STORE|file-secret|secret\.txt/);
+    const updatedRes = await fetch(`${base}/api/presets`, {
+      method: 'POST', headers: h,
+      body: JSON.stringify({ name: '云运动组合', target: 'mac', agent: 'codex', model: 'deepseek-v4', mode: 'queue' })
+    });
+    assert.equal(updatedRes.status, 200);
+    assert.equal((await updatedRes.json()).updated, true);
+    const list = await (await fetch(`${base}/api/presets`, { headers: h })).json();
+    assert.equal(list.presets.length, 1);
+    assert.equal(list.presets[0].name, '云运动组合');
+    assert.equal(list.presets[0].target, 'mac');
+    await control.close();
+    control = createControlServer({ dataDir: dir, config: testConfig(), secrets });
+    address = await control.listen(0, '127.0.0.1');
+    base = `http://127.0.0.1:${address.port}`;
+    const persisted = await (await fetch(`${base}/api/presets`, { headers: h })).json();
+    assert.equal(persisted.presets.length, 1);
+    assert.equal(persisted.presets[0].model, 'deepseek-v4');
+    const id = persisted.presets[0].id;
+    assert.equal((await fetch(`${base}/api/presets/${id}`, { method: 'DELETE', headers: h })).status, 200);
+    assert.equal((await (await fetch(`${base}/api/presets`, { headers: h })).json()).presets.length, 0);
+  } finally {
+    await control.close();
   }
 });
