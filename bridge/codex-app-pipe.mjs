@@ -5,7 +5,8 @@ import os from 'node:os';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 export class CodexAppPipe {
   constructor(options = {}) {
-    this.pipePath = options.pipePath || process.env.CODEX_APP_TOOLS_PIPE_PATH || '';
+    this.explicitPipePath = options.pipePath || process.env.CODEX_APP_TOOLS_PIPE_PATH || '';
+    this.pipePath = this.explicitPipePath;
     this.token = options.token || process.env.CODEX_APP_TOOLS_TOKEN || '';
     this.getFallbackThreadId = options.getFallbackThreadId || (async () => '');
     this.socket = null;
@@ -15,8 +16,28 @@ export class CodexAppPipe {
     this.buffer = Buffer.alloc(0);
     this.toolsCache = null;
   }
-  discoverPipePath() {
-    if (this.pipePath) return this.pipePath;
+  discoverPipePath(force = false) {
+    if (this.explicitPipePath) return this.explicitPipePath;
+    if (!force && this.pipePath) {
+      if (process.platform === 'win32') {
+        try {
+          const base = this.pipePath.split('\\').pop();
+          const names = fs.readdirSync('//./pipe/');
+          if (names.includes(base)) return this.pipePath;
+        } catch {}
+        this.pipePath = '';
+        this.toolsCache = null;
+      } else if (fs.existsSync(this.pipePath)) {
+        return this.pipePath;
+      } else {
+        this.pipePath = '';
+        this.toolsCache = null;
+      }
+    }
+    if (force) {
+      this.pipePath = '';
+      this.toolsCache = null;
+    }
     if (process.platform === 'win32') {
       try {
         const names = fs.readdirSync('//./pipe/').filter((n) => n.startsWith('codex-app-tools-'));
@@ -38,10 +59,10 @@ export class CodexAppPipe {
     }
     return '';
   }
-  connect(timeoutMs = 5000) {
+  connect(timeoutMs = 5000, retried = false) {
     if (this.socket && !this.socket.destroyed) return Promise.resolve(this.socket);
     if (this.connecting) return this.connecting;
-    const pipePath = this.discoverPipePath();
+    const pipePath = this.discoverPipePath(retried);
     if (!pipePath) return Promise.reject(new Error('Codex app tools pipe not found (is Codex App running?)'));
     this.connecting = new Promise((resolve, reject) => {
       const socket = net.createConnection(pipePath);
@@ -61,7 +82,18 @@ export class CodexAppPipe {
         socket.on('error', () => {});
         resolve(socket);
       });
-      socket.once('error', (err) => { clearTimeout(timer); this.connecting = null; try { socket.destroy(); } catch {} reject(err); });
+      socket.once('error', (err) => {
+        clearTimeout(timer);
+        this.connecting = null;
+        try { socket.destroy(); } catch {}
+        if (!retried && !this.explicitPipePath && (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED')) {
+          this.pipePath = '';
+          this.toolsCache = null;
+          this.connect(timeoutMs, true).then(resolve, reject);
+          return;
+        }
+        reject(err);
+      });
     });
     return this.connecting;
   }
