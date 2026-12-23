@@ -183,6 +183,20 @@ function formatTime(value) {
   if (!value) return '-';
   try { return new Date(value).toLocaleString('zh-CN', { hour12: false }); } catch { return value; }
 }
+function formatPerformance(performance) {
+  const labels = [
+    ['processLaunch', '进程启动'],
+    ['processReady', '进程就绪'],
+    ['authConfigLoaded', '认证/配置'],
+    ['firstEvent', '首个事件'],
+    ['firstTool', '首个工具'],
+    ['completed', '完成']
+  ];
+  return labels
+    .filter(([key]) => Number.isFinite(performance?.stages?.[key]))
+    .map(([key, label]) => `${label} ${performance.stages[key]}ms`)
+    .join(' · ');
+}
 function renderTaskList() {
   const list = $('task-list');
   list.replaceChildren();
@@ -328,6 +342,8 @@ function renderDetail() {
     ['超时上限', `${task.timeoutSec} 秒`]
   ];
   if (sessionId) pairs.push(['外部会话', sessionId]);
+  const performanceText = formatPerformance(task.resultMeta?.performance);
+  if (performanceText) pairs.push(['分段耗时', performanceText]);
   for (const [key, value] of pairs) {
     meta.append(el('div', {}, [el('dt', { text: key }), el('dd', { text: value })]));
   }

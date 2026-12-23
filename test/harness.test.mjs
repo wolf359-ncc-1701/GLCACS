@@ -81,7 +81,11 @@ test('DshHarness supports native steer, non-blocking prompt, file upload receipt
       if (method === 'session/wait') return {
         reason: 'idle',
         state: { cursor: 5, running: false, queue: [], pendingInput: [] },
-        output: { records: [{ type: 'event', event: { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'hidden reasoning' }, { type: 'text', text: 'DSH_WAIT_FINAL' }] } } } }] }
+        output: { records: [{ type: 'event', event: { seq: 5, type: 'assistant/message', data: { message: { content: [
+          { type: 'reasoning', text: 'hidden reasoning' },
+          { type: 'tool_call', text: 'hidden tool text' },
+          { type: 'text', text: 'DSH_WAIT_FINAL' }
+        ] } } } }] }
       };
       if (method === 'models/catalog') return { default: { provider: 'deepseek', model: 'ds-chat' }, groups: [{ id: 'deepseek', name: 'DS', models: [{ id: 'ds-chat', name: 'Chat' }, { id: 'ds-pro', name: 'Pro' }] }] };
       if (method === 'session/selectModel') return { selected: { provider: args.request.provider, model: args.request.model } };
@@ -111,8 +115,11 @@ test('DshHarness supports native steer, non-blocking prompt, file upload receipt
   assert.equal(sent.finalAnswerMeta.reason, 'not_waited');
   const waitedSend = await harness.handle('messages.send', { sessionId: 's1', text: '等待结果', mode: 'queue', waitSec: 1 });
   assert.equal(waitedSend.finalAnswer, 'DSH_WAIT_FINAL');
+  assert.doesNotMatch(waitedSend.finalAnswer, /hidden reasoning|hidden tool text/);
   assert.equal(waitedSend.finalAnswerSource, 'dsh.assistant_message');
   assert.equal(waitedSend.finalAnswerMeta.adapter, 'dsh');
+  assert.ok(waitedSend.events.some((event) => event.kind === 'reasoning'));
+  assert.ok(waitedSend.events.some((event) => event.kind === 'tool'));
   assert.ok(calls.some((c) => c.method === 'session/selectModel' && c.args.request.model === 'ds-pro'));
   await harness.handle('queue.update', { sessionId: 's1', itemId: 'item-1', action: { kind: 'edit', content: '新文本' } });
   assert.equal(calls.find((c) => c.method === 'session/updateQueue').args.request.action.content[0].text, '新文本');
@@ -202,7 +209,13 @@ test('Full bridge integration: history, file transfer, model resolution, resume,
   assert.equal(firstDone.finalAnswerSource, 'codex-cli.assistant_message');
   assert.equal(firstDone.finalAnswerMeta.adapter, 'codex-cli');
   assert.ok(firstDone.finalAnswerMeta.candidateCount >= 1);
+  assert.equal(firstDone.resultMeta.performance.adapter, 'codex-cli');
+  assert.ok(Number.isFinite(firstDone.resultMeta.performance.stages.processLaunch));
+  assert.ok(Number.isFinite(firstDone.resultMeta.performance.stages.authConfigLoaded));
+  assert.ok(Number.isFinite(firstDone.resultMeta.performance.stages.firstEvent));
+  assert.ok(Number.isFinite(firstDone.resultMeta.performance.stages.completed));
   assert.ok(firstDone.events.some((e) => e.kind === 'assistant'));
+  assert.ok(firstDone.events.some((e) => e.kind === 'timing'));
   const second = await sendMessage({ sessionId: firstDone.sessionId, text: '第二轮 resume' });
   const secondDone = (await (await fetch(`${base}/api/tasks/${second.taskId}/wait?timeoutSec=30`, { headers: h })).json()).task;
   assert.equal(secondDone.status, 'succeeded', secondDone.error);
@@ -318,6 +331,12 @@ test('App-pipe turn tracking handles steer merged into the same running turn ID'
   assert.equal(result.finalAnswerSource, 'codex-app.assistant_message.final_answer');
   assert.equal(result.finalAnswerMeta.adapter, 'codex-app');
   assert.equal(result.finalAnswerMeta.turnId, 'turn-1');
+  assert.equal(result.meta.performance.adapter, 'codex-app-pipe');
+  assert.ok(Number.isFinite(result.meta.performance.stages.processLaunch));
+  assert.ok(Number.isFinite(result.meta.performance.stages.authConfigLoaded));
+  assert.ok(Number.isFinite(result.meta.performance.stages.firstEvent));
+  assert.ok(Number.isFinite(result.meta.performance.stages.completed));
   assert.ok(result.events.some((e) => e.kind === 'assistant' && e.text === 'MERGED_STEER_OK'));
+  assert.ok(result.events.some((e) => e.kind === 'timing'));
   assert.ok(!result.summary.includes('old partial'));
 });

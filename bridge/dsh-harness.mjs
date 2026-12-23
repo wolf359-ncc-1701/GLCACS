@@ -266,6 +266,8 @@ export class DshHarness {
           const deadline = Date.now() + Math.min(120, waitSec) * 1000;
           let state = null;
           let pieces = [];
+          let events = [];
+          const seenEventKeys = new Set();
           while (Date.now() < deadline) {
             if (payload.signal?.aborted) {
               await this.client.cancelSession(sessionId);
@@ -278,12 +280,19 @@ export class DshHarness {
               state = w.state;
               const ex = extractAssistantText([...(w.output?.records || [])].sort((a, b) => Number(a.event?.seq || 0) - Number(b.event?.seq || 0)));
               if (ex.text) pieces.push(ex.text);
+              for (const event of ex.events) {
+                const key = `${event.kind}:${event.text || JSON.stringify(event.data || '')}`;
+                if (seenEventKeys.has(key)) continue;
+                seenEventKeys.add(key);
+                events.push(event);
+              }
               if (ex.lastText) lastAssistantText = ex.lastText;
               if (w.reason === 'idle' || w.reason === 'input-required') { result.stopReason = w.reason; break; }
             } catch {}
           }
           result.state = state;
           result.text = pieces.join('\n\n');
+          result.events = events.slice(0, 1000);
         }
         const answer = !result.cancelled && result.stopReason === 'idle' ? lastAssistantText.trim() : '';
         result.finalAnswer = answer;

@@ -247,7 +247,11 @@ test('DSH client uses RPC envelope, authenticates with cookie, and extracts assi
         state: { cursor: 3, active: true, running: false, queue: [], pendingInput: [] },
         output: {
           records: [
-            { type: 'event', event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'internal thoughts' }, { type: 'text', text: 'second' }] } } } },
+            { type: 'event', event: { seq: 3, type: 'assistant/message', data: { message: { content: [
+              { type: 'reasoning', text: 'internal thoughts' },
+              { type: 'tool_call', text: 'tool payload should not enter body' },
+              { type: 'text', text: 'second' }
+            ] } } } },
             { type: 'event', event: { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first' }] } } } }
           ],
           truncated: false
@@ -269,16 +273,24 @@ test('DSH client uses RPC envelope, authenticates with cookie, and extracts assi
     assert.equal(result.finalAnswerSource, 'dsh.assistant_message');
     assert.equal(result.finalAnswerMeta.adapter, 'dsh');
     assert.doesNotMatch(result.summary, /internal thoughts/);
+    assert.doesNotMatch(result.summary, /tool payload should not enter body/);
+    assert.ok(result.events.some((event) => event.kind === 'reasoning'));
+    assert.ok(result.events.some((event) => event.kind === 'tool'));
     assert.match(streamed, /first[\s\S]*second/);
+    assert.doesNotMatch(streamed, /internal thoughts|tool payload should not enter body/);
     assert.deepEqual(seenMethods.slice(0, 3).map((m) => m.method), ['session/create', 'session/state', 'session/prompt']);
     assert.equal(seenMethods[2].args.request.content[0].text, 'say DSH_OK');
     assert.match(seenMethods[0].cookie, /dsh_auth=ok/);
   } finally {
     globalThis.fetch = originalFetch;
   }
-  const nested = extractAssistantText([{ event: { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'nested' }] } } } }]);
+  const nested = extractAssistantText([{ event: { seq: 7, type: 'assistant/message', data: { message: { content: [
+    { type: 'unknown', text: 'unknown content should not enter body' },
+    { type: 'text', text: 'nested' }
+  ] } } } }]);
   assert.equal(nested.text, 'nested');
   assert.deepEqual(nested.pieces, ['nested']);
+  assert.doesNotMatch(nested.text, /unknown content should not enter body/);
   assert.equal(nested.lastText, 'nested');
   assert.equal(nested.maxSeq, 7);
   assert.ok(defaultProfiles().codex.args.includes('--approve-for-me'));

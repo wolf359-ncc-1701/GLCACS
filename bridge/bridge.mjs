@@ -59,6 +59,23 @@ export function buildProfiles(config) {
   return result;
 }
 
+function createCodexTiming(adapter) {
+  const startedAtMs = Date.now();
+  const stages = {};
+  const notes = {};
+  return {
+    adapter,
+    startedAtMs,
+    mark(stage, note = '') {
+      if (!Object.hasOwn(stages, stage)) stages[stage] = Date.now() - startedAtMs;
+      if (note && !notes[stage]) notes[stage] = note;
+    },
+    performance() {
+      return { adapter, startedAtMs, stages, ...(Object.keys(notes).length ? { notes } : {}) };
+    }
+  };
+}
+
 export function resolveExecutable(command, extraPaths = [], envPath = process.env.PATH || '') {
   if (!command) return null;
   if (/[\\/]/.test(command)) {
@@ -433,6 +450,7 @@ export class BridgeAgent {
           status: record.termination ? 'cancelled' : 'succeeded',
           exitCode: 0,
           summary: result.text || result.sessionId,
+          events: Array.isArray(result.events) ? result.events.slice(0, 1000) : [],
           finalAnswer: !record.termination && (result.finalAnswer || '').trim(),
           finalAnswerSource: !record.termination && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
           finalAnswerMeta: !record.termination && result.finalAnswer ? (result.finalAnswerMeta || null) : { reason: record.termination ? 'cancelled' : (result.finalAnswerMeta?.reason || 'extraction_unavailable') },
@@ -454,6 +472,7 @@ export class BridgeAgent {
         status: record.termination || result.status,
         exitCode: result.exitCode ?? (result.status === 'succeeded' ? 0 : null),
         summary: result.summary || '',
+        events: Array.isArray(result.events) ? result.events.slice(0, 1000) : [],
         error: record.termination ? 'Cancelled by user' : (result.error || null),
         finalAnswer: !record.termination && result.status === 'succeeded' ? (result.finalAnswer || '').trim() : '',
         finalAnswerSource: !record.termination && result.status === 'succeeded' && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
@@ -616,8 +635,15 @@ export class BridgeAgent {
       if (localFiles.length) {
         prompt += `\n\n[用户随消息上传了以下附件，文件已保存在本机，请使用工具读取；图片也已通过图片参数附加：]\n${localFiles.map((f) => `- ${f.name} (${f.mimeType || 'unknown'}) -> ${f.localPath}`).join('\n')}`;
       }
-      if (profile.useAppPipe !== false && (resumeId || !task.cwd) && await this.isAppPipeAvailable()) {
-        return this.runCodexViaAppPipe(record, profile, { resumeId, modelUsed, thinking: task.reasoningEffort || '', prompt, localFiles });
+      if (profile.useAppPipe !== false && (resumeId || !task.cwd)) {
+        const timing = createCodexTiming('codex-app-pipe');
+        record.timing = timing;
+        timing.mark('processLaunch');
+        if (await this.isAppPipeAvailable()) {
+          timing.mark('processReady');
+          timing.mark('authConfigLoaded', 'app_pipe_tools_list');
+          return this.runCodexViaAppPipe(record, profile, { resumeId, modelUsed, thinking: task.reasoningEffort || '', prompt, localFiles, timing });
+        }
       }
       const approvalArgs = profile.approvalArgs || ['--approve-for-me'];
       const modelArgs = [];
@@ -631,8 +657,18 @@ export class BridgeAgent {
       const finalArgs = [...(profile.commandPrefixArgs || []), ...args];
       const executable = resolveExecutable(profile.command, this.config.extraPath);
       if (!executable) throw new Error(`Codex executable not found: ${profile.command}`);
-      const state = { threadId: resumeId, events: [], lastAgentText: '', modelUsed: modelUsed || sessionInfo?.model || '' };
+      const timing = createCodexTiming('codex-cli');
+      record.timing = timing;
+      timing.mark('processLaunch');
+      const state = { threadId: resumeId, events: [], lastAgentText: '', modelUsed: modelUsed || sessionInfo?.model || '', timing };
       const result = await this.spawnCodexProcess(record, executable, finalArgs, cwd, prompt, state, profile);
+      timing.mark('completed');
+      const performance = timing.performance();
+      this.send({
+        type: 'task.output',
+        id: task.id,
+        data: `[Codex 耗时] ${Object.entries(performance.stages).map(([key, value]) => `${key}=${value}ms`).join(' ')}\n`
+      });
       const assistantEvents = state.events.filter((e) => e.kind === 'assistant' && typeof e.text === 'string' && e.text.trim());
       const lastAssistant = result.status === 'succeeded' ? assistantEvents.at(-1) : null;
       const finalAnswer = lastAssistant ? lastAssistant.text.trim() : '';
@@ -643,7 +679,7 @@ export class BridgeAgent {
         exitCode: result.exitCode,
         error: result.error || null,
         summary: state.lastAgentText ? state.lastAgentText.slice(0, 8000) : '',
-        events: state.events.slice(0, 1000),
+        events: [...state.events.slice(0, 999), { kind: 'timing', performance }].slice(0, 1000),
         finalAnswer,
         finalAnswerSource: finalAnswer ? 'codex-cli.assistant_message' : 'none',
         finalAnswerMeta: finalAnswer
@@ -653,7 +689,8 @@ export class BridgeAgent {
           externalSessionId: state.threadId || resumeId || undefined,
           model: state.modelUsed || undefined,
           modelProvider: providerUsed || undefined,
-          attachments: localFiles.map((f) => ({ name: f.name, size: f.size }))
+          attachments: localFiles.map((f) => ({ name: f.name, size: f.size })),
+          performance
         }
       });
       return result;
@@ -696,7 +733,14 @@ export class BridgeAgent {
   async runCodexViaAppPipe(record, profile, info) {
     const { task } = record;
     record.isAppTurn = true;
-    const { resumeId, modelUsed, thinking, prompt } = info;
+    const { resumeId, modelUsed, thinking, prompt, timing } = info;
+    const turnTiming = timing || createCodexTiming('codex-app-pipe');
+    record.timing = turnTiming;
+    if (!timing) {
+      turnTiming.mark('processLaunch');
+      turnTiming.mark('processReady');
+      turnTiming.mark('authConfigLoaded', 'app_pipe_ready');
+    }
     const pipe = this.getAppPipe();
     const validThinking = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(thinking) ? thinking : '';
     const existingIds = new Set();
@@ -706,6 +750,14 @@ export class BridgeAgent {
     let status = 'succeeded';
     let error = null;
     const sendDone = (st, errText, summary = '', events = [], finalAnswer = '', finalAnswerSource = 'none', finalAnswerMeta = null) => {
+      turnTiming.mark('completed');
+      const performance = turnTiming.performance();
+      this.send({
+        type: 'task.output',
+        id: task.id,
+        data: `[Codex App 耗时] ${Object.entries(performance.stages).map(([key, value]) => `${key}=${value}ms`).join(' ')}\n`
+      });
+      const timedEvents = [...events.slice(0, 999), { kind: 'timing', performance }].slice(0, 1000);
       this.send({
         type: 'task.result',
         id: task.id,
@@ -713,11 +765,11 @@ export class BridgeAgent {
         exitCode: st === 'succeeded' ? 0 : null,
         error: errText || null,
         summary,
-        events,
+        events: timedEvents,
         finalAnswer,
         finalAnswerSource: finalAnswer ? finalAnswerSource : 'none',
         finalAnswerMeta: finalAnswer ? finalAnswerMeta : { ...(finalAnswerMeta || {}), reason: st === 'succeeded' ? 'extraction_unavailable' : `task_${st}` },
-        meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe', turnId: targetTurn?.id || undefined }
+        meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe', turnId: targetTurn?.id || undefined, performance }
       });
     };
     try {
@@ -777,8 +829,13 @@ export class BridgeAgent {
         } else {
           targetTurn = turns.find((t) => t.id === trackedTurnId) || targetTurn;
         }
-        if (targetTurn && !progressNoted) {
-          progressNoted = true;
+        if (targetTurn) {
+          turnTiming.mark('firstEvent');
+          for (const item of targetTurn.items || []) {
+            const itemType = item.type || '';
+            if (['commandExecution', 'functionCall', 'functionCallOutput', 'toolCall', 'tool_call'].includes(itemType)) turnTiming.mark('firstTool');
+          }
+          if (!progressNoted) progressNoted = true;
           this.send({ type: 'task.output', id: task.id, data: `[Codex App 已受理该对话回合（当前状态 ${targetTurn.status}）]\n` });
         }
         if (targetTurn && ['completed', 'failed', 'cancelled', 'error', 'interrupted'].includes(targetTurn.status)) break;
@@ -844,6 +901,8 @@ export class BridgeAgent {
       this.send({ type: 'task.output', id: taskId, data: line + '\n' });
       return;
     }
+    state.timing?.mark('firstEvent');
+    state.timing?.mark('authConfigLoaded', 'inferred_from_first_structured_event');
     const t = obj.type || obj.msg?.type || '';
     const threadId = obj.thread_id || obj.threadId || (t === 'thread.started' ? obj.id : '');
     if (threadId && t === 'thread.started') {
@@ -864,12 +923,14 @@ export class BridgeAgent {
         if (text && state.events.length < 1200) state.events.push({ kind: 'reasoning', text: text.slice(0, 2000) });
       } else if (itType === 'command_execution' || itType === 'local_shell_call') {
         if (!completed) return;
+        state.timing?.mark('firstTool');
         const cmd = it.command || it.cmd || '';
         const out = it.aggregated_output ?? it.output ?? '';
         const exit = it.exit_code ?? it.exitCode ?? '';
         this.emitCodexEvent(taskId, state, 'tool', `[工具: shell] ${cmd}\n${String(out).trim()}\n(exit ${exit})`, { name: 'shell', command: cmd, exitCode: exit });
       } else if (itType === 'mcp_tool_call' || itType === 'tool_call' || itType === 'function_call') {
         if (!completed) return;
+        state.timing?.mark('firstTool');
         const name = it.tool || it.name || it.server || 'tool';
         this.emitCodexEvent(taskId, state, 'tool', `[工具: ${name}] ${JSON.stringify(it.arguments ?? it.input ?? '').slice(0, 800)}\n${String(it.result?.content?.[0]?.text || it.output || it.status || '').slice(0, 4000)}`, { name });
       } else if (itType === 'file_change') {

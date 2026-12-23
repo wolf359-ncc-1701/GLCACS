@@ -26,19 +26,21 @@ function jarHeader(jar) {
 
 export function extractAssistantText(value) {
   const pieces = [];
+  const reasoningPieces = [];
+  const toolPieces = [];
+  const otherPieces = [];
+  const events = [];
   let maxSeq = 0;
 
-  function contentText(message) {
+  function classifyContent(message) {
     const content = message?.content;
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
+    if (typeof content === 'string') return [{ type: 'text', text: content }];
+    if (!Array.isArray(content)) return [];
     return content.map((part) => {
       if (typeof part === 'string') return part;
-      const type = String(part?.type || '').toLowerCase();
-      if (type.includes('reasoning') || type.includes('thinking')) return '';
-      if (part && typeof part.text === 'string') return part.text;
-      return '';
-    }).join('');
+      if (!part || typeof part !== 'object') return { type: 'other', data: part };
+      return part;
+    }).filter(Boolean);
   }
 
   function visit(node) {
@@ -48,8 +50,28 @@ export function extractAssistantText(value) {
     if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
     if (eventType === 'assistant/message') {
       const data = node.data || node.event?.data || node.payload || node;
-      const text = contentText(data.message || data);
-      if (text) pieces.push(text);
+      for (const part of classifyContent(data.message || data)) {
+        if (typeof part === 'string') {
+          pieces.push(part);
+          continue;
+        }
+        const type = String(part?.type || '').toLowerCase();
+        if (type === 'text' && typeof part.text === 'string' && part.text) {
+          pieces.push(part.text);
+          events.push({ kind: 'assistant', text: part.text });
+        } else if (type === 'reasoning' || type === 'thinking') {
+          if (typeof part.text === 'string' && part.text) {
+            reasoningPieces.push(part.text);
+            events.push({ kind: 'reasoning', text: part.text });
+          }
+        } else if (type.includes('tool') || type === 'function' || type === 'function_call' || type === 'functionCall') {
+          toolPieces.push(part);
+          events.push({ kind: 'tool', name: type, data: { ...part } });
+        } else {
+          otherPieces.push(part);
+          events.push({ kind: 'other', type, data: { ...part } });
+        }
+      }
       return;
     }
     if (Array.isArray(node)) {
@@ -63,7 +85,16 @@ export function extractAssistantText(value) {
   }
 
   visit(value);
-  return { text: pieces.join('\n\n'), pieces: [...pieces], lastText: pieces.at(-1) || '', maxSeq };
+  return {
+    text: pieces.join('\n\n'),
+    pieces: [...pieces],
+    lastText: pieces.at(-1) || '',
+    maxSeq,
+    reasoningPieces: [...reasoningPieces],
+    toolPieces: [...toolPieces],
+    otherPieces: [...otherPieces],
+    events
+  };
 }
 
 export class DshClient {
@@ -232,6 +263,8 @@ export class DshClient {
 
     const deadline = Date.now() + timeoutSec * 1000;
     const seenTexts = [];
+    const events = [];
+    const seenEventKeys = new Set();
     let lastAssistantText = '';
     while (Date.now() < deadline) {
       if (signal?.aborted) {
@@ -258,6 +291,12 @@ export class DshClient {
         return left - right;
       });
       const extracted = extractAssistantText(records);
+      for (const event of extracted.events) {
+        const key = `${event.kind}:${event.text || JSON.stringify(event.data || '')}`;
+        if (seenEventKeys.has(key)) continue;
+        seenEventKeys.add(key);
+        events.push(event);
+      }
       for (const piece of extracted.pieces) {
         if (!piece || seenTexts.includes(piece)) continue;
         seenTexts.push(piece);
@@ -274,6 +313,7 @@ export class DshClient {
           sessionId: activeSession,
           summary: seenTexts.join('\n\n') || '(DSH turn completed without assistant text)',
           meta: { ...meta, stopReason: 'idle' },
+          events: events.slice(0, 1000),
           finalAnswer: answer,
           finalAnswerSource: answer ? 'dsh.assistant_message' : 'none',
           finalAnswerMeta: answer
@@ -291,6 +331,7 @@ export class DshClient {
           sessionId: activeSession,
           summary: [...seenTexts, note].join('\n\n'),
           meta: { ...meta, stopReason: 'input-required' },
+          events: events.slice(0, 1000),
           finalAnswer: '',
           finalAnswerSource: 'none',
           finalAnswerMeta: { reason: 'input_required', stopReason: 'input-required' }
