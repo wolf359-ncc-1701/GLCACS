@@ -9,7 +9,7 @@ fs.mkdirSync(outDir, { recursive: true });
 const secrets = JSON.parse(fs.readFileSync(path.join(root, 'data', 'secrets.json'), 'utf8'));
 const sshKey = process.env.GLCACS_SSH_KEY || path.join(os.homedir(), '.ssh', 'glcacs_ed25519');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : 'all';
-const wsServerUrl = process.env.GLCACS_REMOTE_WS_URL || 'ws://100.91.219.17:18787/ws/bridge';
+const wsServerUrl = process.env.GLCACS_REMOTE_WS_URL || 'wss://desktop-pl0iie1.tail59f5f7.ts.net/ws/bridge';
 function run(command, args, input) {
   const result = spawnSync(command, args, { encoding: 'utf8', input, maxBuffer: 10 * 1024 * 1024 });
   if (result.stdout) process.stdout.write(result.stdout);

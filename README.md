@@ -74,7 +74,9 @@ node scripts\deploy-remote.mjs
 - Mac：安装到 `/Users/verity_a/.glcacs`，加载 `~/Library/LaunchAgents/com.glcacs.bridge.plist`。
 - 安卓 Termux：安装到 `/data/data/com.termux/files/home/.glcacs`，写入 `~/.termux/boot/start-glcacs-bridge.sh` 并立即启动。
 
-远程 bridge 默认连接 `ws://100.91.219.17:18787/ws/bridge`，可用环境变量 `GLCACS_REMOTE_WS_URL` 覆盖。
+远程 bridge 默认连接已验证可用的公网 Funnel WebSocket `wss://desktop-pl0iie1.tail59f5f7.ts.net/ws/bridge`（对校园网里不稳定的 Tailscale DERP 中继不敏感），可用环境变量 `GLCACS_REMOTE_WS_URL` 覆盖为内网直连或其他地址。
+
+如果校园网锐捷设备出现 TLS/DERP 拦截导致手机 Tailscale 掉线（`tailscale status` 看到 DERP 证书为 `ruijie.com.cn` 自签名），开启 Tailscale Funnel 后让手机 bridge 走上述 `wss://` 公网地址即可，不再需要手机 Tailscale 保持在线。
 
 ## 将安卓 Bridge 接入 DSH Go
 
@@ -88,6 +90,8 @@ ssh -i $key -p 8022 u0_a476@100.116.187.91 'cd ~/.glcacs && node dsh-pair.mjs --
 ```
 
 命令输出 8 位配对码（`XXXX XXXX`）。在手机上打开 **DSH Go → 设置 → 远程连接（Settings → Remote connection）**，核对并批准。Cookie 保存到 `~/.glcacs/dsh-session.json`（权限 600），bridge 自动加载，无需重启。
+
+如果 SSH 因手机 Tailscale 掉线或 Termux sshd 未运行而超时，只要手机 bridge 在线，就不必用 SSH：直接在 GLCACS 控制台选择 `Android DSH` → `终端命令`，执行同样的 `cd ~/.glcacs && node dsh-pair.mjs --config config.json`，配对码会直接出现在右侧“执行输出”里。通过 HTTP API 下发命令任务也同样可以。
 
 ## 给 Gemini App Agent 的指令模板
 

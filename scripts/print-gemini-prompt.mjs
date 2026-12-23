@@ -10,7 +10,9 @@ const ts = spawnSync('tailscale', ['ip', '-4'], { encoding: 'utf8' });
 const tailscaleIp = ts.status === 0 ? ts.stdout.trim().split(/\r?\n/)[0] : '100.91.219.17';
 const tailnetUrl = `http://${tailscaleIp}:${config.port}`;
 const publicFile = path.join(root, 'runtime', 'public-url.txt');
-const publicUrl = fs.existsSync(publicFile) ? fs.readFileSync(publicFile, 'utf8').trim() : '';
+const serveStatus = spawnSync('tailscale', ['serve', 'status'], { encoding: 'utf8' });
+const serveMatch = serveStatus.status === 0 ? serveStatus.stdout.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i) : null;
+const publicUrl = serveMatch ? serveMatch[0].replace(/\/$/, '') : (fs.existsSync(publicFile) ? fs.readFileSync(publicFile, 'utf8').trim() : '');
 const taskPrompt = `请帮我操作 GLCACS 远程控制台完成我的任务。打开页面：{URL}/#key=${secrets.consoleToken}
 页面会自动登录。之后按以下步骤执行：
 1. 在左侧“目标设备”选择设备：Windows、Mac，或 Android DSH。
