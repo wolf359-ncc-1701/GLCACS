@@ -74,6 +74,16 @@ export function resolveExecutable(command, extraPaths = [], envPath = process.en
       try { if (fs.statSync(candidateUpper).isFile()) return candidateUpper; } catch {}
     }
   }
+  if (process.platform === 'win32' && command.toLowerCase() === 'codex') {
+    try {
+      const base = 'C:\\Program Files\\WindowsApps';
+      const dirsFound = fs.readdirSync(base).filter((name) => name.startsWith('OpenAI.Codex_')).sort().reverse();
+      for (const dir of dirsFound) {
+        const candidate = path.join(base, dir, 'app', 'resources', 'codex.exe');
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    } catch {}
+  }
   return null;
 }
 

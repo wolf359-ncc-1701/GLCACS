@@ -26,6 +26,16 @@ $bridgeConfig = [ordered]@{
   profiles = [ordered]@{ dsh = $null }
 }
 $bridgeConfigPath = Join-Path $runtimeDir 'windows-bridge.json'
+$codexExe = (Get-Command codex.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $codexExe) {
+  $codexExe = Get-ChildItem 'C:\Program Files\WindowsApps' -Filter 'OpenAI.Codex_*' -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending |
+    ForEach-Object { Join-Path $_.FullName 'app\resources\codex.exe' } |
+    Where-Object { Test-Path -LiteralPath $_ } |
+    Select-Object -First 1
+}
+$codexProfile = if ($codexExe) { @{ command = $codexExe } } else { @{} }
+$bridgeConfig.profiles = [ordered]@{ dsh = $null; codex = $codexProfile }
 $bridgeConfig | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $bridgeConfigPath -Encoding UTF8
 
 function Test-LocalServer {
