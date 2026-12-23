@@ -8,7 +8,7 @@ import { createControlServer } from '../src/server.js';
 import { BridgeAgent } from '../bridge/bridge.mjs';
 import { DshClient, extractAssistantText, pairDsh } from '../bridge/dsh-client.mjs';
 import { defaultProfiles } from '../bridge/bridge.mjs';
-const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43) };
+const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43), apiToken: 'A'.repeat(43) };
 async function waitFor(predicate, timeoutMs = 5000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -154,6 +154,127 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   });
   assert.equal(offline.status, 409);
   ws.close();
+});
+test('v1 run API supports compact summaries, ETag, long-poll results and cached usage', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-v1-'));
+  const control = createControlServer({
+    dataDir: dir,
+    config: { ...testConfig(), recoveryGraceMs: 5000, usageCacheMs: 1000 },
+    secrets
+  });
+  const address = await control.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${address.port}`;
+  const consoleHeaders = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  const apiHeaders = { Authorization: `Bearer ${secrets.apiToken}` };
+  assert.equal((await fetch(`${base}/api/v1/runs`)).status, 401);
+  const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const messages = [];
+  let startedTask = null;
+  let usageRequests = 0;
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    messages.push(msg);
+    if (msg.type === 'task.start') startedTask = msg.task;
+    if (msg.type === 'harness.request') {
+      if (msg.action === 'usage.read' && msg.payload?.provider === 'opencode-go') {
+        usageRequests += 1;
+        setTimeout(() => ws.send(JSON.stringify({
+          type: 'harness.response',
+          requestId: msg.requestId,
+          ok: true,
+          data: {
+            provider: 'opencode-go',
+            source: 'ccswitch-local',
+            checkedAt: '2026-12-23T12:00:00.000Z',
+            stale: false,
+            windows: {
+              rolling: { status: 'ok', usedPercent: 71, remainingPercent: 29, resetsAt: '2026-12-23T13:00:00.000Z' },
+              weekly: { status: 'ok', usedPercent: 91, remainingPercent: 9, resetsAt: '2026-12-28T00:00:00.000Z' },
+              monthly: { status: 'ok', usedPercent: 61, remainingPercent: 39, resetsAt: '2027-01-10T00:00:00.000Z' }
+            }
+          }
+        })), 30);
+      }
+    }
+  });
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => messages.some((m) => m.type === 'hello.ack'));
+  const created = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: consoleHeaders,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', prompt: 'v1 tracking test', timeoutSec: 30 })
+  })).json();
+  await waitFor(() => startedTask?.id === created.task.id);
+  ws.send(JSON.stringify({
+    type: 'task.accepted', id: startedTask.id, attemptId: startedTask.attemptId, runToken: startedTask.runToken
+  }));
+  let summaryRes;
+  for (let i = 0; i < 50; i++) {
+    summaryRes = await fetch(`${base}/api/v1/runs/${startedTask.id}`, { headers: apiHeaders });
+    if ((await summaryRes.clone().json()).status === 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.equal(summaryRes.status, 200);
+  const summary = await summaryRes.json();
+  assert.equal(summary.status, 'running');
+  assert.equal(summary.terminal, false);
+  assert.equal(summary.output, undefined);
+  assert.equal(summary.events, undefined);
+  assert.equal(summary.prompt, undefined);
+  assert.ok(summary.revision >= 2);
+  const etag = summaryRes.headers.get('etag');
+  assert.ok(etag);
+  const notModified = await fetch(`${base}/api/v1/runs/${startedTask.id}`, {
+    headers: { ...apiHeaders, 'If-None-Match': etag }
+  });
+  assert.equal(notModified.status, 304);
+  const activeList = await (await fetch(`${base}/api/v1/runs?active=1`, { headers: apiHeaders })).json();
+  assert.ok(activeList.items.some((item) => item.id === startedTask.id));
+
+  const waitPromise = fetch(`${base}/api/v1/runs/${startedTask.id}/wait?afterRevision=${summary.revision}&timeoutSec=5`, {
+    headers: apiHeaders
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  ws.send(JSON.stringify({
+    type: 'task.result',
+    id: startedTask.id,
+    attemptId: startedTask.attemptId,
+    runToken: startedTask.runToken,
+    outboxId: 'v1-result-outbox',
+    status: 'succeeded',
+    exitCode: 0,
+    finalAnswer: 'V1_FINAL_ANSWER',
+    finalAnswerSource: 'test.assistant_message',
+    events: [{ kind: 'assistant', text: 'V1_FINAL_ANSWER' }]
+  }));
+  const waitedResponse = await waitPromise;
+  assert.equal(waitedResponse.status, 200);
+  const waited = await waitedResponse.json();
+  assert.equal(waited.status, 'succeeded');
+  assert.equal(waited.terminal, true);
+  assert.equal(waited.timedOut, false);
+  assert.ok(waited.revision > summary.revision);
+  const resultSummary = await (await fetch(`${base}/api/v1/runs/${startedTask.id}/result`, { headers: apiHeaders })).json();
+  assert.equal(resultSummary.finalAnswer, 'V1_FINAL_ANSWER');
+  assert.equal(resultSummary.finalAnswerSource, 'test.assistant_message');
+  assert.equal(resultSummary.events, undefined);
+  assert.equal(resultSummary.eventsCount, 1);
+  const activeAfter = await (await fetch(`${base}/api/v1/runs?active=1`, { headers: apiHeaders })).json();
+  assert.equal(activeAfter.items.some((item) => item.id === startedTask.id), false);
+
+  const [usageA, usageB] = await Promise.all([
+    fetch(`${base}/api/v1/usage/opencode-go`, { headers: apiHeaders }).then((response) => response.json()),
+    fetch(`${base}/api/v1/usage`, { headers: apiHeaders }).then((response) => response.json())
+  ]);
+  assert.equal(usageRequests, 1);
+  assert.equal(usageA.provider, 'opencode-go');
+  assert.equal(usageA.windows.rolling.usedPercent, 71);
+  assert.equal(usageA.windows.rolling.remainingPercent, 29);
+  assert.equal(usageB.windows.weekly.usedPercent, 91);
+  assert.equal(JSON.stringify(usageA).includes(secrets.apiToken), false);
+  ws.close();
+  await control.close();
 });
 test('Server restart keeps active tasks recovering and reconciles matching attempts', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-recover-restart-'));

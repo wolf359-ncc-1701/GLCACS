@@ -4,6 +4,8 @@
   "publicBaseUrl": "https://desktop-pl0iie1.tail59f5f7.ts.net",
   "maxOutputChars": 2000000,
   "recoveryGraceMs": 60000,
+  "usageTarget": "mac",
+  "usageCacheMs": 45000,
   "expectedDevices": [
     {
       "id": "desktop-pl0iie1",

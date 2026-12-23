@@ -10,9 +10,10 @@ import { DshHarness } from '../bridge/dsh-harness.mjs';
 import { BridgeAgent } from '../bridge/bridge.mjs';
 import { createControlServer } from '../src/server.js';
 import { CodexAppPipe } from '../bridge/codex-app-pipe.mjs';
+import { readCcSwitchOpenCodeUsage } from '../bridge/opencode-usage.mjs';
 import net from 'node:net';
 import crypto from 'node:crypto';
-const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43) };
+const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43), apiToken: 'A'.repeat(43) };
 const mockScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'mock-codex-cli.mjs');
 async function waitFor(fn, timeoutMs = 8000) {
   const start = Date.now();
@@ -453,4 +454,49 @@ test('Bridge keeps Codex/DSH work running across control WS disconnect and persi
   assert.equal(entry.attemptId, created.task.attemptId);
   assert.equal(entry.runToken, created.task.runToken);
   assert.equal(fs.existsSync(path.join(runtimeDir, 'result-outbox.jsonl')), true);
+});
+test('OpenCode Go usage adapter reads ccSwitch credential and returns normalized quota without exposing it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-usage-'));
+  const dbPath = path.join(dir, 'cc-switch.db');
+  const credential = 'sk-usage-test-secret-value';
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, is_current INTEGER, settings_config TEXT)');
+  db.prepare('INSERT INTO providers VALUES (?,?,?,?,?)').run(
+    'p1', 'codex', 'OpenCode Go', 1,
+    JSON.stringify({ auth: { OPENAI_API_KEY: credential }, config: '' })
+  );
+  db.close();
+  let seenUrl = '';
+  let seenAuth = '';
+  const result = await readCcSwitchOpenCodeUsage({
+    dbPath,
+    endpoint: 'https://usage.test/v1/usage',
+    now: () => '2026-12-23T12:00:00.000Z',
+    fetchImpl: async (url, init) => {
+      seenUrl = String(url);
+      seenAuth = init.headers.Authorization;
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 71, resetsAt: '2026-12-23T06:14:46.000Z' },
+          weekly: { status: 'ok', percent: 91, resetsAt: '2026-12-28T00:00:00.000Z' },
+          monthly: { status: 'limited', percent: 61, resetsAt: '2027-01-10T16:29:07.000Z' }
+        }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  assert.equal(seenUrl, 'https://usage.test/v1/usage');
+  assert.equal(seenAuth, `Bearer ${credential}`);
+  assert.equal(result.provider, 'opencode-go');
+  assert.equal(result.source, 'ccswitch-local');
+  assert.equal(result.windows.rolling.usedPercent, 71);
+  assert.equal(result.windows.rolling.remainingPercent, 29);
+  assert.equal(result.windows.weekly.usedPercent, 91);
+  assert.equal(result.windows.monthly.status, 'limited');
+  assert.equal(result.checkedAt, '2026-12-23T12:00:00.000Z');
+  assert.equal(JSON.stringify(result).includes(credential), false);
+  await assert.rejects(() => readCcSwitchOpenCodeUsage({
+    dbPath,
+    endpoint: 'https://usage.test/v1/usage',
+    fetchImpl: async () => new Response('secret-bearing upstream body', { status: 401 })
+  }), (error) => /HTTP 401/.test(error.message) && !error.message.includes(credential));
 });

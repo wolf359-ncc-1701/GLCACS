@@ -197,6 +197,22 @@ POST /api/tasks/<id>/cancel
 
 bridge 在本地 `runtime/active-runs.json` 保存活动任务摘要，终态先写入 `runtime/result-outbox.jsonl`，收到服务端 ack 后才删除。WebSocket 短断不会终止在途 Codex/DSH 回合；重连时通过 `activeRuns` 心跳和 `runs.reconcile` 对账。
 
+### 只读追踪与用量 API
+
+`/api/v1/*` 接受浏览器 `consoleToken`，也接受 `data/secrets.json` 中的只读 `apiToken`，只支持 GET：
+
+```text
+GET /api/v1/runs/<id>
+GET /api/v1/runs/<id>/result?include=events
+GET /api/v1/runs/<id>/wait?afterRevision=12&timeoutSec=25
+GET /api/v1/runs?active=1&updatedAfter=<epoch-ms-or-ISO>
+GET /api/v1/usage/opencode-go
+```
+
+运行摘要只返回状态、revision、时间、会话和错误等紧凑字段，不返回 `output`、`events` 或 `prompt`；单任务摘要支持 ETag/If-None-Match。结果接口单独返回 `finalAnswer`、来源和错误。长轮询在 revision 增长、进入终态、`waiting_human` 或 `unknown` 时返回。
+
+OpenCode Go 用量由 Mac bridge 在本机只读访问 ccSwitch 数据库并查询其内置 `token_plan/opencode_go` 对应的官方 usage 接口。控制服务只接收 `rolling/weekly/monthly` 的百分比、剩余百分比、状态和重置时间，不返回 API Key；结果默认缓存 45 秒，多个并发请求合并为一次探测。
+
 网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
 
 ## 测试与端到端检查

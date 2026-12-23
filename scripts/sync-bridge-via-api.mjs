@@ -11,7 +11,7 @@ const targets = [
   { id: 'mac', dir: '/Users/verity_a/.glcacs', node: '/Applications/ChatGPT.app/Contents/Resources/node', restart: 'nohup sh -c "sleep 3; /bin/launchctl kickstart -k gui/$(id -u)/com.glcacs.bridge" >/dev/null 2>&1 & echo RESTART_SCHEDULED' },
   { id: 'dn2101', dir: '/data/data/com.termux/files/home/.glcacs', node: '/data/data/com.termux/files/usr/bin/node', restart: "nohup sh -c 'sleep 3; /data/data/com.termux/files/home/.glcacs/start-bridge.sh' >/dev/null 2>&1 & echo RESTART_SCHEDULED" }
 ].filter((t) => !only || t.id === only || (only === 'android' && t.id === 'dn2101'));
-const files = ['bridge.mjs', 'dsh-client.mjs', 'dsh-pair.mjs', 'dsh-harness.mjs', 'codex-store.mjs', 'codex-app-pipe.mjs'];
+const files = ['bridge.mjs', 'dsh-client.mjs', 'dsh-pair.mjs', 'dsh-harness.mjs', 'codex-store.mjs', 'codex-app-pipe.mjs', 'opencode-usage.mjs'];
 async function runCmd(target, command, timeoutSec = 40) {
   const r = await fetch(`${base}/api/tasks`, { method: 'POST', headers, body: JSON.stringify({ target, kind: 'command', command, timeoutSec }) });
   const body = await r.json();

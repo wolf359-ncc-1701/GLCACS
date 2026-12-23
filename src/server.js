@@ -44,9 +44,10 @@ export function loadSecrets(dataDir, env = process.env) {
   } catch {}
   const secrets = {
     bridgeToken: env.GLCACS_BRIDGE_TOKEN || stored.bridgeToken || crypto.randomBytes(32).toString('base64url'),
-    consoleToken: env.GLCACS_CONSOLE_TOKEN || stored.consoleToken || crypto.randomBytes(32).toString('base64url')
+    consoleToken: env.GLCACS_CONSOLE_TOKEN || stored.consoleToken || crypto.randomBytes(32).toString('base64url'),
+    apiToken: env.GLCACS_API_TOKEN || stored.apiToken || crypto.randomBytes(32).toString('base64url')
   };
-  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN) {
+  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN || !env.GLCACS_API_TOKEN) {
     atomicWrite(file, JSON.stringify({ ...stored, ...secrets }, null, 2));
     try { fs.chmodSync(file, 0o600); } catch {}
   }
@@ -107,6 +108,7 @@ class TaskStore {
         if (typeof task.error !== 'string' && task.error !== null) task.error = null;
         if (!task.attemptId) task.attemptId = crypto.randomBytes(8).toString('hex');
         if (!task.runToken) task.runToken = crypto.randomBytes(16).toString('hex');
+        if (!Number.isInteger(task.revision) || task.revision < 0) task.revision = 0;
         if (['queued', 'running', 'waiting_human'].includes(task.status)) {
           task.recoveryFrom = task.status;
           task.status = 'recovering';
@@ -164,6 +166,7 @@ class TaskStore {
       status: 'queued',
       attemptId: crypto.randomBytes(8).toString('hex'),
       runToken: crypto.randomBytes(16).toString('hex'),
+      revision: 1,
       recoveryFrom: null,
       recoveryReason: null,
       recoveringSince: null,
@@ -208,15 +211,34 @@ class TaskStore {
   transition(task, status, patch = {}) {
     if (!task || !VALID_STATUSES.has(status)) return;
     if (TERMINAL_STATUSES.has(task.status)) return;
+    const before = JSON.stringify([
+      task.status, task.resultMeta, task.sessionId, task.error, task.waitingReason,
+      task.recoveryFrom, task.recoveryReason, task.recoveryDeadlineAt, task.unknownReason,
+      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta
+    ]);
     task.status = status;
     Object.assign(task, patch);
     task.updatedAt = new Date().toISOString();
+    const after = JSON.stringify([
+      task.status, task.resultMeta, task.sessionId, task.error, task.waitingReason,
+      task.recoveryFrom, task.recoveryReason, task.recoveryDeadlineAt, task.unknownReason,
+      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta
+    ]);
+    if (before !== after) task.revision = (task.revision || 0) + 1;
     if (status === 'running' && !task.startedAt) task.startedAt = new Date().toISOString();
     if (TERMINAL_STATUSES.has(status)) {
       task.finishedAt = new Date().toISOString();
       this.clearTimer(task.id);
       this.audit(status, task);
     }
+    this.persistSoon();
+    for (const listener of this.listeners) listener(task);
+  }
+
+  touch(task) {
+    if (!task) return;
+    task.revision = (task.revision || 0) + 1;
+    task.updatedAt = new Date().toISOString();
     this.persistSoon();
     for (const listener of this.listeners) listener(task);
   }
@@ -605,8 +627,7 @@ export function createControlServer(options = {}) {
         if (taskForBridge && msg.meta && typeof msg.meta === 'object') {
           taskForBridge.resultMeta = { ...(taskForBridge.resultMeta || {}), ...msg.meta };
           if (msg.meta.externalSessionId) taskForBridge.sessionId = String(msg.meta.externalSessionId);
-          taskForBridge.updatedAt = new Date().toISOString();
-          store.persistSoon();
+          store.touch(taskForBridge);
         }
         break;
       case 'task.output':
@@ -756,6 +777,22 @@ export function createControlServer(options = {}) {
     return requireAuth(req, res);
   }
 
+  function requireReadAuth(req, res) {
+    const ip = req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (authFailures.get(ip) || []).filter((t) => now - t < 60_000);
+    if (recent.length >= 20) {
+      sendError(res, 429, 'rate_limited', 'Too many failed authentication attempts');
+      return false;
+    }
+    const bearer = bearerFrom(req);
+    if (safeEqual(bearer, secrets.consoleToken) || (secrets.apiToken && safeEqual(bearer, secrets.apiToken))) return true;
+    recent.push(now);
+    authFailures.set(ip, recent);
+    sendError(res, 401, 'unauthorized', 'Bearer token required');
+    return false;
+  }
+
   const files = new FileStore(dataDir);
   const presets = new PresetStore(dataDir);
   const harnessService = new HarnessService({
@@ -776,6 +813,175 @@ export function createControlServer(options = {}) {
       return id.includes('dn2101') || id.includes('android') || id.includes('dsh') ? 'dsh' : 'codex';
     }
   });
+
+  const usageCacheMs = Math.max(500, Number(config.usageCacheMs || 45_000));
+  const usageCache = new Map();
+  const usagePending = new Map();
+
+  function runSummary(task) {
+    const summary = {
+      id: task.id,
+      status: task.status,
+      terminal: TERMINAL_STATUSES.has(task.status),
+      revision: task.revision || 0,
+      target: task.target,
+      deviceId: task.deviceId,
+      deviceLabel: task.deviceLabel || task.deviceId,
+      kind: task.kind,
+      agent: task.agent || null,
+      mode: task.mode || 'queue',
+      model: task.model || null,
+      sessionId: task.sessionId || null,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt || task.createdAt,
+      startedAt: task.startedAt || null,
+      finishedAt: task.finishedAt || null,
+      hasFinalAnswer: Boolean(task.finalAnswer),
+      finalAnswerChars: typeof task.finalAnswer === 'string' ? task.finalAnswer.length : 0,
+      error: task.error || null
+    };
+    if (task.waitingReason) summary.waitingReason = task.waitingReason;
+    if (task.unknownReason) summary.unknownReason = task.unknownReason;
+    if (task.recoveryReason) {
+      summary.recovery = {
+        from: task.recoveryFrom || null,
+        reason: task.recoveryReason,
+        since: task.recoveringSince || null,
+        deadlineAt: task.recoveryDeadlineAt || null
+      };
+    }
+    return summary;
+  }
+
+  function runResult(task, includeEvents = false) {
+    return {
+      id: task.id,
+      status: task.status,
+      terminal: TERMINAL_STATUSES.has(task.status),
+      revision: task.revision || 0,
+      finalAnswer: task.finalAnswer || '',
+      finalAnswerSource: task.finalAnswerSource || 'none',
+      finalAnswerMeta: task.finalAnswerMeta || null,
+      error: task.error || null,
+      resultSummary: task.resultSummary || null,
+      resultMeta: task.resultMeta || null,
+      eventsCount: Array.isArray(task.events) ? task.events.length : 0,
+      ...(includeEvents ? { events: Array.isArray(task.events) ? task.events : [] } : {})
+    };
+  }
+
+  function taskEtag(task, suffix = 'run') {
+    return `W/"${task.id}-${task.revision || 0}-${suffix}"`;
+  }
+
+  function sendTaskJson(req, res, task, value, suffix = 'run') {
+    const etag = taskEtag(task, suffix);
+    securityHeaders(res);
+    res.setHeader('ETag', etag);
+    const ifNoneMatch = String(req.headers['if-none-match'] || '');
+    if (ifNoneMatch.split(',').map((value) => value.trim()).includes(etag)) {
+      res.writeHead(304);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(value));
+  }
+
+  async function readOpenCodeUsage() {
+    const provider = 'opencode-go';
+    const cached = usageCache.get(provider);
+    if (cached && Date.now() - cached.cachedAtMs < usageCacheMs) {
+      return { ...cached.data, cached: true, stale: false };
+    }
+    if (usagePending.has(provider)) return usagePending.get(provider);
+    const pending = (async () => {
+      try {
+        const data = await harnessService.callBridge(config.usageTarget || 'mac', 'usage.read', { provider }, 15_000);
+        const entry = { data: { ...data, provider }, cachedAtMs: Date.now() };
+        usageCache.set(provider, entry);
+        return { ...entry.data, cached: false, stale: false };
+      } catch {
+        if (cached) return { ...cached.data, cached: true, stale: true, staleReason: 'ccswitch_unavailable' };
+        throw Object.assign(new Error('OpenCode Go usage is unavailable'), { statusCode: 502, code: 'usage_unavailable' });
+      } finally {
+        usagePending.delete(provider);
+      }
+    })();
+    usagePending.set(provider, pending);
+    return pending;
+  }
+
+  async function handleV1Api(req, res, url) {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      return sendError(res, 405, 'method_not_allowed', 'Only GET is supported');
+    }
+    if (!requireReadAuth(req, res)) return;
+
+    if (url.pathname === '/api/v1/usage' || url.pathname === '/api/v1/usage/opencode-go') {
+      const provider = url.searchParams.get('provider') || 'opencode-go';
+      if (provider !== 'opencode-go') return sendError(res, 400, 'unsupported_provider', 'Only opencode-go is supported');
+      return sendJson(res, 200, await readOpenCodeUsage());
+    }
+
+    if (url.pathname === '/api/v1/runs') {
+      const activeOnly = ['1', 'true'].includes(String(url.searchParams.get('active') || '').toLowerCase());
+      const statusFilter = url.searchParams.get('status') || '';
+      const updatedAfterRaw = url.searchParams.get('updatedAfter') || '';
+      let updatedAfterMs = 0;
+      if (updatedAfterRaw) {
+        updatedAfterMs = /^\d+$/.test(updatedAfterRaw) ? Number(updatedAfterRaw) : Date.parse(updatedAfterRaw);
+        if (!Number.isFinite(updatedAfterMs)) return sendError(res, 400, 'bad_updated_after', 'updatedAfter must be epoch ms or ISO time');
+      }
+      const limit = clampInt(url.searchParams.get('limit'), 1, 200, 50);
+      const items = [...store.tasks.values()]
+        .filter((task) => !activeOnly || !TERMINAL_STATUSES.has(task.status))
+        .filter((task) => !statusFilter || task.status === statusFilter)
+        .filter((task) => !updatedAfterMs || (Date.parse(task.updatedAt || task.createdAt) || 0) > updatedAfterMs)
+        .sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || b.createdAtMs) - (Date.parse(a.updatedAt || a.createdAt) || a.createdAtMs))
+        .slice(0, limit)
+        .map(runSummary);
+      return sendJson(res, 200, { items, count: items.length, serverTime: new Date().toISOString() });
+    }
+
+    const match = url.pathname.match(/^\/api\/v1\/runs\/([a-f0-9]+)(\/result|\/wait)?$/);
+    if (!match) return sendError(res, 404, 'not_found', 'Endpoint not found');
+    const task = store.get(match[1]);
+    if (!task) return sendError(res, 404, 'run_not_found', 'Run not found');
+    const sub = match[2] || '';
+
+    if (!sub) return sendTaskJson(req, res, task, runSummary(task));
+    if (sub === '/result') {
+      const includeEvents = ['1', 'true', 'events', 'all'].includes(String(url.searchParams.get('include') || '').toLowerCase());
+      return sendTaskJson(req, res, task, runResult(task, includeEvents), includeEvents ? 'result-events' : 'result');
+    }
+
+    const afterRevision = Number(url.searchParams.get('afterRevision') ?? task.revision);
+    const timeoutSec = clampInt(url.searchParams.get('timeoutSec'), 1, 30, 25);
+    const wakeStatus = (candidate) => TERMINAL_STATUSES.has(candidate.status) || ['waiting_human', 'unknown'].includes(candidate.status);
+    let timedOut = false;
+    if (!(task.revision > afterRevision || wakeStatus(task))) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          store.listeners.delete(onChange);
+          resolve();
+        };
+        const onChange = (changed) => {
+          if (changed.id === task.id && ((changed.revision || 0) > afterRevision || wakeStatus(changed))) finish();
+        };
+        const timer = setTimeout(() => { timedOut = true; finish(); }, timeoutSec * 1000);
+        timer.unref?.();
+        store.listeners.add(onChange);
+        if ((task.revision || 0) > afterRevision || wakeStatus(task)) finish();
+      });
+    }
+    return sendTaskJson(req, res, task, { ...runSummary(task), waited: true, timedOut }, 'wait');
+  }
 
   function deviceStatus() {
     const expected = config.expectedDevices || [];
@@ -808,6 +1014,10 @@ export function createControlServer(options = {}) {
   async function handleApi(req, res, url) {
     if (url.pathname.startsWith('/api/harness') || url.pathname.startsWith('/api/files') || url.pathname.startsWith('/api/bridge-files/')) {
       await harnessService.handle(req, res, url);
+      return;
+    }
+    if (url.pathname.startsWith('/api/v1/')) {
+      await handleV1Api(req, res, url);
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/health') {

@@ -9,6 +9,7 @@ import { DshClient } from './dsh-client.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { DshHarness } from './dsh-harness.mjs';
 import { CodexAppPipe, formatAppTurn } from './codex-app-pipe.mjs';
+import { readCcSwitchOpenCodeUsage } from './opencode-usage.mjs';
 
 const DEFAULT_CODEX_ARGS = [
   'exec',
@@ -1282,6 +1283,11 @@ export class BridgeAgent {
     try {
       const action = String(msg.action || '');
       const payload = msg.payload || {};
+      if (action === 'usage.read') {
+        const provider = String(payload.provider || 'opencode-go');
+        if (provider !== 'opencode-go') throw new Error(`Unsupported usage provider: ${provider}`);
+        return reply(true, await readCcSwitchOpenCodeUsage());
+      }
       if (this.isDshRequest(payload)) {
         const profile = this.profiles[payload.agent] || this.profiles.dsh;
         const harness = this.getDshHarness(profile.name || 'dsh', profile);
