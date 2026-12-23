@@ -58,9 +58,55 @@
             <label for="agent-select">智能体</label>
             <select id="agent-select" name="agent"></select>
           </div>
+          <div id="session-controls" class="session-controls">
+            <div class="session-subhead">
+              <h3>历史对话与模型</h3>
+              <button id="refresh-sessions-button" type="button" class="small-button">刷新对话</button>
+            </div>
+            <label for="session-select">历史对话选择器</label>
+            <select id="session-select" name="sessionId">
+              <option value="__new__">新建对话（默认）</option>
+            </select>
+            <p id="session-count-label" class="muted session-count">选择设备后自动加载历史对话</p>
+            <label for="session-title-input">或直接输入对话标题</label>
+            <input id="session-title-input" name="sessionTitle" type="text" placeholder="例如：云运动（已有同名对话会续发）">
+            <div class="inline-action-row">
+              <input id="session-search-input" type="search" placeholder="搜索对话标题或内容" aria-label="搜索历史对话">
+              <button id="search-sessions-button" type="button" class="small-button">搜索对话</button>
+            </div>
+            <div class="button-row">
+              <button id="load-history-button" type="button" class="small-button">查看对话历史</button>
+              <button id="session-state-button" type="button" class="small-button">对话状态</button>
+              <button id="cancel-session-button" type="button" class="small-button">取消当前轮</button>
+            </div>
+            <label for="model-select">模型选择器</label>
+            <div class="inline-action-row">
+              <select id="model-select" name="model"></select>
+              <button id="load-models-button" type="button" class="small-button">刷新模型</button>
+            </div>
+            <label for="model-custom-input">自定义模型 ID（可选，优先于下拉框）</label>
+            <input id="model-custom-input" type="text" placeholder="例如：ccs-opencode/deepseek-v4.1-flash">
+            <label for="provider-input">模型提供方（可选）</label>
+            <input id="provider-input" name="modelProvider" type="text" placeholder="留空使用默认提供方">
+            <label for="delivery-mode-select">发送方式（排队 / 插队）</label>
+            <select id="delivery-mode-select" name="mode">
+              <option value="queue">排队（当前轮完成后执行）</option>
+              <option value="steer">插队（优先引导 / 打断当前轮）</option>
+            </select>
+            <div id="permission-field" hidden>
+              <label for="permission-select">工具权限预设（DSH）</label>
+              <div class="inline-action-row">
+                <select id="permission-select"></select>
+                <button id="apply-permission-button" type="button" class="small-button">应用权限</button>
+              </div>
+            </div>
+          </div>
           <div id="prompt-field">
-            <label for="prompt-input">任务指令</label>
+            <label for="prompt-input">任务指令 / 会话消息</label>
             <textarea id="prompt-input" name="prompt" rows="5" placeholder="给所选终端上的智能体下达任务"></textarea>
+            <label for="files-input">发送文件（可选，可多选）</label>
+            <input id="files-input" name="files" type="file" multiple>
+            <p id="file-summary" class="muted session-count"></p>
           </div>
           <div id="command-field" hidden>
             <label for="command-input">终端命令</label>
@@ -100,7 +146,11 @@
           </select>
         </div>
       </div>
-      <div class="task-workspace">
+      <div class="view-tabs" role="tablist" aria-label="右侧视图">
+        <button id="tab-task-detail" type="button" role="tab" aria-selected="true" class="view-tab active">任务详情</button>
+        <button id="tab-session-history" type="button" role="tab" aria-selected="false" class="view-tab">对话记录</button>
+      </div>
+      <div class="task-workspace" id="task-view-panel">
         <div id="task-list" class="task-list" aria-label="任务列表"></div>
         <article class="task-detail" aria-labelledby="detail-title">
           <div class="detail-toolbar">
@@ -129,6 +179,20 @@
           <div id="detail-error" class="error-banner" role="alert" hidden></div>
         </article>
       </div>
+      <section id="session-history-panel" class="session-history-panel" aria-labelledby="history-session-title" hidden>
+        <div class="history-header">
+          <h3 id="history-session-title">未选择对话</h3>
+          <div class="heading-actions">
+            <button id="refresh-history-button" type="button" class="small-button">刷新记录</button>
+            <button id="older-history-button" type="button" class="small-button" disabled>更早消息</button>
+          </div>
+        </div>
+        <p id="history-status" class="muted history-status"></p>
+        <pre id="session-history-transcript" class="session-transcript" tabindex="0">选择历史对话后点击“查看对话历史”，或直接在左侧选择对话。</pre>
+        <h4>会话状态 / 队列 / 待回答问题</h4>
+        <pre id="session-state-output" class="session-state-pre">-</pre>
+        <div id="pending-questions-box" class="pending-questions"></div>
+      </section>
     </section>
   </main>
   <div id="auth-modal" class="auth-backdrop" hidden>

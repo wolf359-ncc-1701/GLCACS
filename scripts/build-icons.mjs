@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const names = ['activity', 'bot', 'check', 'circle-alert', 'clock', 'copy', 'laptop', 'monitor', 'play', 'plug-zap', 'refresh-cw', 'send', 'smartphone', 'square', 'terminal', 'wifi-off'];
+const names = ['activity', 'bot', 'check', 'circle-alert', 'clock', 'copy', 'history', 'laptop', 'monitor', 'paperclip', 'play', 'plug-zap', 'refresh-cw', 'search', 'send', 'smartphone', 'square', 'terminal', 'wifi-off'];
 function pascal(name) {
   return name.replace(/(^|-)(.)/g, (_, __, c) => c.toUpperCase());
 }

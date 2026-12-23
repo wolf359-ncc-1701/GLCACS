@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { CodexStore } from '../bridge/codex-store.mjs';
+import { DshHarness } from '../bridge/dsh-harness.mjs';
+import { BridgeAgent } from '../bridge/bridge.mjs';
+import { createControlServer } from '../src/server.js';
+import { CodexAppPipe } from '../bridge/codex-app-pipe.mjs';
+import net from 'node:net';
+import crypto from 'node:crypto';
+const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43) };
+const mockScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'mock-codex-cli.mjs');
+async function waitFor(fn, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error('waitFor timeout');
+}
+function makeCodexFixture() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-fixture-'));
+  const cwd = path.join(home, 'workspace');
+  fs.mkdirSync(cwd, { recursive: true });
+  const rollDir = path.join(home, 'sessions', '2026', '12');
+  fs.mkdirSync(rollDir, { recursive: true });
+  const roll1 = path.join(rollDir, 'rollout-sess-yun.jsonl');
+  const lines = [
+    { type: 'session_meta', payload: { id: 'sess-yun', cwd } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>secret ctx</environment_context>\n帮我检查今天云运动' }] } },
+    { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'c1', arguments: '{"cmd":"python daily.py"}' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: 'TOOL_RUN_OK' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '今天还没有跑云运动' }] } },
+    { type: 'turn_context', payload: { model: 'deepseek-test', model_provider: 'custom' } }
+  ];
+  fs.writeFileSync(roll1, lines.map((x) => JSON.stringify(x)).join('\n') + '\n');
+  const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+  db.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, name TEXT, cwd TEXT, model TEXT, model_provider TEXT, rollout_path TEXT, updated_at_ms INTEGER, archived INTEGER DEFAULT 0);`);
+  db.prepare('INSERT INTO threads (id,title,name,cwd,model,model_provider,rollout_path,updated_at_ms,archived) VALUES (?,?,?,?,?,?,?,?,0)').run('sess-yun', '很长的初始提示 云运动', '云运动', cwd, 'deepseek-test', 'custom', roll1, 2000);
+  db.prepare('INSERT INTO threads (id,title,name,cwd,model,model_provider,rollout_path,updated_at_ms,archived) VALUES (?,?,?,?,?,?,?,?,0)').run('sess-other', '别的项目', 'GLCACS AGENT', cwd, 'deepseek-test', 'custom', '', 1000);
+  db.close();
+  fs.writeFileSync(path.join(home, 'config.toml'), 'model = "deepseek-test"\nmodel_provider = "custom"\nmodel_catalog_json = \'catalog.json\'\n[model_providers.custom]\nname = "custom"\n');
+  fs.writeFileSync(path.join(home, 'catalog.json'), JSON.stringify({ models: [
+    { slug: 'deepseek-test', display_name: 'DeepSeek Test' },
+    { slug: 'deepseek-pro', display_name: 'DeepSeek Pro' },
+    { slug: 'kimi-test', display_name: 'Kimi' }
+  ] }));
+  return { home, cwd, logFile: path.join(home, 'mock-calls.jsonl') };
+}
+test('CodexStore reads display titles, history tools and resolves DeepSeek models', async () => {
+  const fx = makeCodexFixture();
+  const store = new CodexStore({ codexHome: fx.home });
+  const list = await store.listSessions({ query: '云运动' });
+  assert.equal(list.items[0].sessionId, 'sess-yun');
+  assert.equal(list.items[0].title, '云运动');
+  const history = await store.readHistory({ sessionTitle: '云运动' });
+  assert.match(history.transcript, /帮我检查今天云运动/);
+  assert.doesNotMatch(history.transcript, /secret ctx/);
+  assert.match(history.transcript, /tool_call:exec_command/);
+  assert.match(history.transcript, /TOOL_RUN_OK/);
+  assert.equal(history.session.model, 'deepseek-test');
+  const models = await store.listModels();
+  assert.ok(models.models.some((m) => m.id === 'deepseek-pro'));
+  const resolved = await store.resolveModel('deepseek-pro');
+  assert.equal(resolved.id, 'deepseek-pro');
+});
+test('DshHarness supports native steer, non-blocking prompt, file upload receipts, model and questions', async () => {
+  const calls = [];
+  const client = {
+    rpc: async (method, args) => {
+      calls.push({ method, args });
+      if (method === 'session/list') return { items: [{ sessionId: 's1', updatedAt: 1000, running: false, blank: false }] };
+      if (method === 'session/search') return { items: [{ sessionId: 's1', snippet: '命中片段' }] };
+      if (method === 'fileUploads/upload') return { receiptId: 'rcpt-1' };
+      if (method === 'session/prompt') return { accepted: true };
+      if (method === 'models/catalog') return { default: { provider: 'deepseek', model: 'ds-chat' }, groups: [{ id: 'deepseek', name: 'DS', models: [{ id: 'ds-chat', name: 'Chat' }, { id: 'ds-pro', name: 'Pro' }] }] };
+      if (method === 'session/selectModel') return { selected: { provider: args.request.provider, model: args.request.model } };
+      if (method === 'userQuestions/answer') return true;
+      if (method === 'session/updateQueue') return { accepted: true };
+      return {};
+    },
+    ensureAuth: async () => true
+  };
+  const harness = new DshHarness({ client, ensureAuth: async () => true, readFile: async (f) => Buffer.from(f.name.endsWith('.png') ? 'PNG' : 'TEXT_CONTENT') });
+  const list = await harness.handle('sessions.list', { query: '云' });
+  assert.ok(calls.some((c) => c.method === 'session/list' && c.args._request && !c.args.request));
+  assert.equal(list.items[0].sessionId, 's1');
+  const sent = await harness.handle('messages.send', {
+    sessionId: 's1', text: '插队指令', mode: 'steer', model: 'ds-pro',
+    files: [{ fileId: 'a'.repeat(16), name: 'a.txt', mimeType: 'text/plain' }, { fileId: 'b'.repeat(16), name: 'p.png', mimeType: 'image/png' }]
+  });
+  assert.equal(sent.accepted, true);
+  assert.equal(sent.mode, 'steer');
+  const promptCall = calls.find((c) => c.method === 'session/prompt');
+  assert.equal(promptCall.args.request.mode, 'steer');
+  assert.ok(promptCall.args.request.content.some((p) => p.type === 'file' && p.receiptId === 'rcpt-1'));
+  assert.ok(promptCall.args.request.content.some((p) => p.type === 'image' && p.data));
+  assert.ok(!calls.some((c) => c.method === 'session/wait'), 'non-blocking send should not call wait');
+  assert.ok(calls.some((c) => c.method === 'session/selectModel' && c.args.request.model === 'ds-pro'));
+  await harness.handle('queue.update', { sessionId: 's1', itemId: 'item-1', action: { kind: 'edit', content: '新文本' } });
+  assert.equal(calls.find((c) => c.method === 'session/updateQueue').args.request.action.content[0].text, '新文本');
+  await harness.handle('questions.answer', { sessionId: 's1', callId: 'call-1', answers: [{ id: 'q1', selected: ['允许'] }] });
+  assert.equal(calls.find((c) => c.method === 'userQuestions/answer').args.agentId, 's1');
+  await assert.rejects(() => harness.handle('dsh.rpc', { method: 'credentials/set', args: {} }), /allowed list/);
+});
+test('Full bridge integration: history, file transfer, model resolution, resume, queue remove and steer', async (t) => {
+  const fx = makeCodexFixture();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-harness-server-'));
+  const control = createControlServer({
+    dataDir,
+    config: { host: '127.0.0.1', port: 0, publicBaseUrl: '', maxOutputChars: 100000, expectedDevices: [{ id: 'mac', label: 'Mac', aliases: ['mac'] }] },
+    secrets
+  });
+  const address = await control.listen(0, '127.0.0.1');
+  const bridge = new BridgeAgent({
+    serverUrl: `ws://127.0.0.1:${address.port}/ws/bridge`,
+    token: secrets.bridgeToken,
+    deviceId: 'mac', name: 'Mac', defaultCwd: fx.cwd, maxConcurrent: 4, defaultAgent: 'codex', codexHome: fx.home,
+    profiles: {
+      codex: {
+        type: 'process', adapter: 'codex', label: 'Codex', command: process.execPath,
+        useAppPipe: false,
+        commandPrefixArgs: [mockScript], promptMode: 'stdin', codexHome: fx.home,
+        env: { MOCK_CODEX_HOME: fx.home, MOCK_CODEX_LOG: fx.logFile }
+      },
+      agy: null, dsh: null
+    }
+  }, { baseDir: path.join(dataDir, 'bridge-work') });
+  bridge.start();
+  t.after(async () => { bridge.stop(); await control.close(); });
+  const base = `http://127.0.0.1:${address.port}`;
+  const h = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  await waitFor(() => [...control.server.listeners('connection')].length >= 0);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await fetch(`${base}/api/harness/sessions?target=mac`)).status, 401);
+  const listRes = await (await fetch(`${base}/api/harness/sessions?target=mac&agent=codex&query=云运动`, { headers: h })).json();
+  assert.equal(listRes.items[0].title, '云运动');
+  const hist = await (await fetch(`${base}/api/harness/history?target=mac&sessionId=sess-yun`, { headers: h })).json();
+  assert.match(hist.transcript, /TOOL_RUN_OK/);
+  const upRes = await fetch(`${base}/api/files`, { method: 'POST', headers: h, body: JSON.stringify({ name: 'code.txt', mimeType: 'text/plain', dataBase64: Buffer.from('MAGIC_FILE_7788').toString('base64') }) });
+  assert.equal(upRes.status, 201);
+  const uploaded = (await upRes.json()).files[0];
+  assert.equal((await fetch(`${base}/api/bridge-files/${uploaded.fileId}`)).status, 401);
+  const sendMessage = async (body) => {
+    const r = await fetch(`${base}/api/harness/messages`, { method: 'POST', headers: h, body: JSON.stringify({ target: 'mac', agent: 'codex', ...body }) });
+    assert.ok(r.ok, JSON.stringify(await r.clone().json()));
+    return (await r.json());
+  };
+  const first = await sendMessage({ text: '第一轮', model: 'deepseek-pro', files: [uploaded.fileId] });
+  const firstDone = (await (await fetch(`${base}/api/tasks/${first.taskId}/wait?timeoutSec=30`, { headers: h })).json()).task;
+  assert.equal(firstDone.status, 'succeeded', `${firstDone.error || ''} ${firstDone.output}`);
+  assert.match(firstDone.output, /ATTACHMENT=MAGIC_FILE_7788/);
+  assert.equal(firstDone.sessionId, 'thread-mock-new');
+  assert.ok(firstDone.events.length >= 1);
+  const second = await sendMessage({ sessionId: firstDone.sessionId, text: '第二轮 resume' });
+  const secondDone = (await (await fetch(`${base}/api/tasks/${second.taskId}/wait?timeoutSec=30`, { headers: h })).json()).task;
+  assert.equal(secondDone.status, 'succeeded', secondDone.error);
+  const readLog = () => fs.existsSync(fx.logFile) ? fs.readFileSync(fx.logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  assert.ok(readLog().filter((x) => x.event === 'start').some((x) => x.args.includes('resume')));
+  const slow = await sendMessage({ sessionId: 'thread-mock-new', text: 'SLOW_A' });
+  await waitFor(() => readLog().some((x) => x.event === 'start' && x.prompt.includes('SLOW_A')));
+  const queued = await sendMessage({ sessionId: 'thread-mock-new', text: 'QUEUED_B', mode: 'queue' });
+  await new Promise((r) => setTimeout(r, 300));
+  const qState = (await (await fetch(`${base}/api/tasks/${queued.taskId}`, { headers: h })).json()).task;
+  assert.equal(qState.status, 'queued');
+  await fetch(`${base}/api/harness/queue`, { method: 'POST', headers: h, body: JSON.stringify({ target: 'mac', sessionId: 'thread-mock-new', itemId: queued.taskId, action: { kind: 'remove' } }) });
+  const qDone = (await (await fetch(`${base}/api/tasks/${queued.taskId}/wait?timeoutSec=5`, { headers: h })).json()).task;
+  assert.equal(qDone.status, 'cancelled');
+  await fetch(`${base}/api/tasks/${slow.taskId}/cancel`, { method: 'POST', headers: h });
+  await (await fetch(`${base}/api/tasks/${slow.taskId}/wait?timeoutSec=10`, { headers: h })).json();
+  const slow2 = await sendMessage({ sessionId: 'thread-mock-new', text: 'SLOW_C' });
+  await waitFor(() => readLog().some((x) => x.event === 'start' && x.prompt.includes('SLOW_C')));
+  const steer = await sendMessage({ sessionId: 'thread-mock-new', text: 'STEER_D', mode: 'steer' });
+  const slowDone = (await (await fetch(`${base}/api/tasks/${slow2.taskId}/wait?timeoutSec=10`, { headers: h })).json()).task;
+  assert.equal(slowDone.status, 'cancelled');
+  const steerDone = (await (await fetch(`${base}/api/tasks/${steer.taskId}/wait?timeoutSec=10`, { headers: h })).json()).task;
+  assert.equal(steerDone.status, 'succeeded', steerDone.error);
+  assert.match(steerDone.output, /STEER_D/);
+  const starts = readLog().filter((x) => x.event === 'start').map((x) => x.prompt.trim().slice(0, 8));
+  assert.ok(starts.indexOf('SLOW_C') < starts.findIndex((p) => p.startsWith('STEER_D')));
+});
+test('DSH steer cancels a turn stuck in approval so steer never stalls behind modal approval', async () => {
+  let running = true;
+  const calls = [];
+  const client = {
+    rpc: async (method, args) => {
+      calls.push(method);
+      if (method === 'session/state') return { running, pendingInput: running ? ['approval'] : [] };
+      if (method === 'session/cancel') { running = false; return { accepted: true }; }
+      if (method === 'session/prompt') return { accepted: true };
+      return {};
+    }
+  };
+  const harness = new DshHarness({ client, ensureAuth: async () => true });
+  const res = await harness.handle('messages.send', { sessionId: 's1', text: '新指令', mode: 'steer' });
+  assert.equal(res.accepted, true);
+  assert.equal(res.mode, 'queue');
+  assert.equal(res.requestedMode, 'steer');
+  assert.ok(calls.includes('session/cancel'));
+});
+test('CodexAppPipe speaks UInt32LE JSON-RPC frames and wraps App tools/call schema', async () => {
+  const pipePath = process.platform === 'win32' ? `\\\\.\\pipe\\glcacs-test-${crypto.randomBytes(6).toString('hex')}` : path.join(os.tmpdir(), `glcacs-${crypto.randomBytes(4).toString('hex')}.sock`);
+  const received = [];
+  const server = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32LE(0);
+        if (buf.length < 4 + len) break;
+        const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        received.push(req);
+        const result = req.method === 'tools/list'
+          ? { tools: [{ name: 'send_message_to_thread', namespace: 'codex_app' }] }
+          : { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ ok: true, gotThread: req.params.arguments.threadId }) }] };
+        const body = Buffer.from(JSON.stringify({ id: req.id, jsonrpc: '2.0', result }));
+        const frame = Buffer.alloc(4 + body.length); frame.writeUInt32LE(body.length); body.copy(frame, 4);
+        sock.write(frame);
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(pipePath, resolve));
+  const client = new CodexAppPipe({ pipePath, getFallbackThreadId: async () => 'fallback-thread' });
+  try {
+    const out = await client.callTool('send_message_to_thread', { threadId: 'target-9', prompt: 'hello', model: 'deepseek-x' });
+    assert.equal(out.ok, true);
+    assert.equal(out.gotThread, 'target-9');
+    const callReq = received.find((r) => r.method === 'tools/call');
+    assert.equal(callReq.params.threadId, 'fallback-thread');
+    assert.equal(callReq.params.namespace, 'codex_app');
+    assert.equal(callReq.params.tool, 'send_message_to_thread');
+    assert.equal(callReq.params.callerSource, 'codex');
+  } finally {
+    client.close();
+    await new Promise((resolve) => server.close(resolve));
+    if (process.platform !== 'win32' && fs.existsSync(pipePath)) fs.unlinkSync(pipePath);
+  }
+});
+test('App-pipe turn tracking handles steer merged into the same running turn ID', async () => {
+  const bridge = new BridgeAgent({ token: 'tok', deviceId: 'win', serverUrl: 'ws://127.0.0.1:1/ws/bridge' });
+  const sent = [];
+  bridge.send = (msg) => { sent.push(msg); return true; };
+  let polls = 0;
+  bridge._appPipe = {
+    callTool: async (tool) => {
+      if (tool === 'read_thread') {
+        polls += 1;
+        if (polls === 1) return { turns: [{ id: 'turn-1', status: 'inProgress', items: [{ type: 'agentMessage', id: 'old-msg', text: 'old partial' }] }] };
+        return { turns: [{ id: 'turn-1', status: polls >= 3 ? 'completed' : 'inProgress', items: [
+          { type: 'agentMessage', id: 'old-msg', text: 'old partial' },
+          { type: 'agentMessage', id: 'new-msg', text: 'MERGED_STEER_OK' }
+        ] }] };
+      }
+      if (tool === 'send_message_to_thread') return { accepted: true };
+      return {};
+    }
+  };
+  const record = { task: { id: 'task-steer', prompt: 'steer now', timeoutSec: 10 }, termination: null };
+  await bridge.runCodexViaAppPipe(record, {}, { resumeId: 's1', modelUsed: '', thinking: '', prompt: 'steer now', localFiles: [] });
+  const result = sent.find((m) => m.type === 'task.result');
+  assert.equal(result.status, 'succeeded');
+  assert.equal(result.summary, 'MERGED_STEER_OK');
+  assert.ok(!result.summary.includes('old partial'));
+});

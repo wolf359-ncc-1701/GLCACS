@@ -22,6 +22,44 @@ Gemini App（Chrome 网页） / HTTP Agent
 
 Bridge 主动向控制服务器发起连接，Mac 和安卓不需要暴露 WebSocket 端口。所有任务接口都要求 Bearer Token；控制台密钥通过 URL hash `#key=...` 交给页面并写入 `sessionStorage`，不会进入 HTTP 请求或代理日志。
 
+## 会话级 Harness（Codex App / DSH Go）
+
+支持直接操作已有历史对话，而不是每次新建一次性任务：
+
+- **Codex（Windows / Mac）**：历史读取支持只读 `~/.codex/state_*.sqlite`（侧边栏标题取 `name`）+ rollout JSONL，也支持通过 Codex App 工具管道的 `list_threads` / `read_thread`。发送消息时，只要 Codex App 工具管道在线（`codex-app-tools-*` 命名管道 / Unix socket），bridge 优先走 **Codex App 原生 `create_thread` / `send_message_to_thread` / `read_thread`**，因此即使对话正被 Codex App 打开并持有 writer 锁也不会出现 `thread-store conflict`。管道不可用时回退 `codex exec resume`。模型支持按精确 ID 或关键词（如 `deepseek`）解析，并传给 App 工具或 `-m` 参数。工具调用与结果保存在 `task.events` 中，也显示在任务输出与历史记录中。`steer` 会并发投递给 App 原生引导并追踪回合内新增的 item ID；CLI 模式下则由本地会话队列串行执行 `queue`、中断当前子进程后执行 `steer`。
+- **DSH Go（安卓）**：直接走 DSH 原生 Web RPC，支持会话列表/全文搜索/分页历史事件、`queue` 与 `steer` 原生模式、队列项 `edit/remove/steer`、取消当前轮、重命名/分叉、模型目录与 `session/selectModel`、技能列表、`userQuestions/answer` 结构化提问/审批回答和权限预设切换。
+- **文件附件**：浏览器多文件上传或 API `dataBase64` 上传到 `/api/files`。Codex 附件由 bridge 下载到本地缓存，图片通过 `-i` 原生附加，所有文件路径写入附件清单供智能体读取；DSH 图片走原生 image content，非图片文件走 `fileUploads/upload` 换取 `receiptId` 后作为原生文件附件投递。
+
+常用 HTTP 接口（除 `/api/bridge-files/*` 接受 bridgeToken 外均要求 `consoleToken`）：
+
+```text
+GET  /api/harness/context?target=windows&agent=codex&query=云运动
+GET  /api/harness/sessions?target=mac&agent=codex&query=关键词
+GET  /api/harness/history?target=mac&sessionId=<id> 或 &title=云运动
+GET  /api/harness/models?target=windows&agent=codex
+POST /api/files                         # JSON {name,mimeType,dataBase64} 或 multipart files
+POST /api/harness/sessions              # {target, agent, cwd?, model?}（DSH 立即创建，Codex 首发创建）
+POST /api/harness/messages              # {target, agent, sessionId 或 sessionTitle, text, mode: "queue"|"steer", model, modelProvider, files: [fileId], waitSec?}
+POST /api/harness/cancel                # {target, agent, sessionId}
+POST /api/harness/model                 # {target, agent, sessionId, model, modelProvider?, reasoningEffort?}
+POST /api/harness/queue                 # DSH 原生 updateQueue；Codex 也支持本地队列 edit/remove/steer
+GET  /api/harness/state?target=&agent=&sessionId=
+GET  /api/harness/questions/pending?target=android&sessionId=
+POST /api/harness/questions/answer      # {target:"android", sessionId, callId, answers:[{id, selected:[...], custom?}]}
+GET  /api/harness/permissions?target=android
+POST /api/harness/permissions           # {target:"android", sessionId, preset}
+GET  /api/harness/skills?target=android&sessionId=
+POST /api/harness/rpc                   # 白名单内 DSH 原生 RPC 透传（拒绝 credentials/settings 修改）
+```
+
+`/api/harness/messages` 的语义：DSH 默认非阻塞投递并立即返回 `{accepted, sessionId}`（原生支持运行中 queue/steer），可用 `waitSec` 要求最多等待一段时间；Codex 返回 `{taskId, sessionId}`，通过 `GET /api/tasks/<taskId>/wait` 等待本轮完成，任务完成后 `sessionId`/`resultMeta.externalSessionId` 可继续用于下一轮。
+
+免 SSH 更新远端 bridge 代码（不覆盖目标设备的 `config.json` 与 `dsh-session.json`）：
+
+```powershell
+node scripts\sync-bridge-via-api.mjs
+```
+
 ## 本机预置的三台终端
 
 | 目标 ID | 可用别名 | Bridge | 智能体 profile |

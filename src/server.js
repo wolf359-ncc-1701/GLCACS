@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { FileStore } from './files.js';
+import { HarnessService } from './harness.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
@@ -128,6 +130,13 @@ class TaskStore {
       command: input.command || '',
       cwd: input.cwd || '',
       sessionId: input.sessionId || '',
+      sessionTitle: input.sessionTitle || '',
+      model: input.model || '',
+      modelProvider: input.modelProvider || '',
+      reasoningEffort: input.reasoningEffort || '',
+      mode: input.mode || input.deliveryMode || 'queue',
+      files: Array.isArray(input.files) ? input.files : [],
+      events: [],
       timeoutSec: clampInt(input.timeoutSec, 5, 7200, input.kind === 'agent' ? 900 : 120),
       status: 'queued',
       createdAt: new Date(now).toISOString(),
@@ -325,16 +334,33 @@ export function createControlServer(options = {}) {
         prompt: task.prompt,
         cwd: task.cwd || undefined,
         timeoutSec: task.timeoutSec,
-        sessionId: task.sessionId || undefined
+        sessionId: task.sessionId || undefined,
+        sessionTitle: task.sessionTitle || undefined,
+        model: task.model || undefined,
+        modelProvider: task.modelProvider || undefined,
+        reasoningEffort: task.reasoningEffort || undefined,
+        mode: task.mode || 'queue',
+        files: Array.isArray(task.files) ? task.files : []
       }
     });
-    if (sent) {
-      store.scheduleTimeout(task, (expired) => {
-        sendToBridge(bridge, { type: 'task.cancel', id: expired.id, reason: 'timeout' });
-        store.transition(expired, 'timeout', { error: `Task exceeded ${expired.timeoutSec}s timeout` });
-      });
-    }
     return sent;
+  }
+
+  function createAndDispatch(input) {
+    const target = String(input.target || '').trim();
+    if (!target) throw Object.assign(new Error('target is required'), { statusCode: 400, code: 'target_required' });
+    const kind = input.kind || (input.command ? 'command' : 'agent');
+    if (kind !== 'command' && kind !== 'agent') throw Object.assign(new Error('kind must be command or agent'), { statusCode: 400 });
+    if (kind === 'command' && !String(input.command || '').trim()) throw Object.assign(new Error('command is required'), { statusCode: 400 });
+    if (kind === 'agent' && !String(input.prompt || '').trim() && !(input.files || []).length) {
+      throw Object.assign(new Error('prompt or files is required for agent tasks'), { statusCode: 400, code: 'prompt_required' });
+    }
+    const resolved = resolveTarget(target);
+    if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
+    if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
+    const task = store.create({ ...input, target, kind, prompt: input.prompt ? String(input.prompt) : '', command: input.command ? String(input.command) : '' }, resolved);
+    if (resolved.online) dispatch(task, resolved.bridge);
+    return task;
   }
 
   function flushQueuedForBridge(bridge) {
@@ -359,22 +385,40 @@ export function createControlServer(options = {}) {
       bridge.info.profiles = msg.profiles.slice(0, 50);
       return;
     }
+    if (msg.type === 'harness.response') {
+      harnessService?.handleResponse(bridge, msg);
+      return;
+    }
     const task = msg.id ? store.get(String(msg.id)) : null;
     if (task && task.deviceId !== bridge.info.deviceId) return;
     switch (msg.type) {
       case 'task.accepted':
+        if (task && !TERMINAL_STATUSES.has(task.status)) {
+          store.scheduleTimeout(task, (expired) => {
+            sendToBridge(bridge, { type: 'task.cancel', id: expired.id, reason: 'timeout' });
+            store.transition(expired, 'timeout', { error: `Task exceeded ${expired.timeoutSec}s timeout` });
+          });
+        }
         store.transition(task, 'running');
+        break;
+      case 'task.meta':
+        if (task && msg.meta && typeof msg.meta === 'object') {
+          task.resultMeta = { ...(task.resultMeta || {}), ...msg.meta };
+          if (msg.meta.externalSessionId) task.sessionId = String(msg.meta.externalSessionId);
+          store.persistSoon();
+        }
         break;
       case 'task.output':
         store.appendOutput(task, msg.data);
         break;
       case 'task.result': {
         const status = TERMINAL_STATUSES.has(msg.status) ? msg.status : 'failed';
+        if (Array.isArray(msg.events)) task.events = msg.events.slice(0, 2000);
         store.transition(task, status, {
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : (status === 'succeeded' ? 0 : null),
           error: msg.error || (status === 'succeeded' ? null : task.error),
           resultSummary: msg.summary ? String(msg.summary).slice(0, 20_000) : null,
-          resultMeta: msg.meta || null
+          resultMeta: { ...(task.resultMeta || {}), ...(msg.meta || {}) }
         });
         break;
       }
@@ -425,9 +469,10 @@ export function createControlServer(options = {}) {
       bridgeSockets.delete(ws);
       if (!bridge || bridges.get(bridge.info.deviceId)?.ws !== ws) return;
       bridges.delete(bridge.info.deviceId);
+      harnessService?.handleBridgeClosed(bridge.info.deviceId);
       for (const task of store.tasks.values()) {
-        if (task.deviceId === bridge.info.deviceId && task.status === 'running') {
-          store.transition(task, 'failed', { error: 'Bridge disconnected during task execution' });
+        if (task.deviceId === bridge.info.deviceId && (task.status === 'running' || task.status === 'queued')) {
+          store.transition(task, 'failed', { error: task.status === 'running' ? 'Bridge disconnected during task execution' : 'Bridge disconnected before queued task started' });
         }
       }
     });
@@ -458,6 +503,32 @@ export function createControlServer(options = {}) {
     return false;
   }
 
+  function requireBridgeOrConsoleAuth(req, res) {
+    const bearer = bearerFrom(req);
+    if (safeEqual(bearer, secrets.bridgeToken) || safeEqual(bearer, secrets.consoleToken)) return true;
+    return requireAuth(req, res);
+  }
+
+  const files = new FileStore(dataDir);
+  const harnessService = new HarnessService({
+    files,
+    requireAuth,
+    requireBridgeOrConsoleAuth,
+    sendToBridge,
+    createTask: createAndDispatch,
+    publicTask: publicSummary,
+    resolveBridge: (target) => {
+      const r = resolveTarget(target);
+      return r ? { online: r.online, bridge: r.bridge, id: r.id } : null;
+    },
+    defaultAgentFor: (target, explicit) => {
+      if (explicit) return explicit;
+      const r = resolveTarget(target);
+      const id = String(r?.bridge?.info?.deviceId || r?.id || target || '').toLowerCase();
+      return id.includes('dn2101') || id.includes('android') || id.includes('dsh') ? 'dsh' : 'codex';
+    }
+  });
+
   function deviceStatus() {
     const expected = config.expectedDevices || [];
     const known = new Map();
@@ -487,6 +558,10 @@ export function createControlServer(options = {}) {
   }
 
   async function handleApi(req, res, url) {
+    if (url.pathname.startsWith('/api/harness') || url.pathname.startsWith('/api/files') || url.pathname.startsWith('/api/bridge-files/')) {
+      await harnessService.handle(req, res, url);
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return sendJson(res, 200, { ok: true, service: 'GLCACS', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
     }
@@ -506,23 +581,7 @@ export function createControlServer(options = {}) {
     }
     if (req.method === 'POST' && (url.pathname === '/api/tasks' || url.pathname === '/api/dispatch')) {
       const input = await readJsonBody(req);
-      const target = String(input.target || '').trim();
-      if (!target) return sendError(res, 400, 'target_required', 'target is required');
-      const kind = input.kind || (input.command ? 'command' : 'agent');
-      if (kind !== 'command' && kind !== 'agent') return sendError(res, 400, 'invalid_kind', 'kind must be command or agent');
-      if (kind === 'command' && !String(input.command || '').trim()) {
-        return sendError(res, 400, 'command_required', 'command is required for command tasks');
-      }
-      if (kind === 'agent' && !String(input.prompt || '').trim()) {
-        return sendError(res, 400, 'prompt_required', 'prompt is required for agent tasks');
-      }
-      const resolved = resolveTarget(target);
-      if (!resolved) return sendError(res, 404, 'unknown_target', `Unknown target: ${target}`);
-      if (!resolved.online && input.queueOffline !== true) {
-        return sendError(res, 409, 'target_offline', `${resolved.label} is offline`);
-      }
-      const task = store.create({ ...input, target, kind, prompt: input.prompt ? String(input.prompt) : '', command: input.command ? String(input.command) : '' }, resolved);
-      if (resolved.online) dispatch(task, resolved.bridge);
+      const task = createAndDispatch(input);
       return sendJson(res, 201, { task: publicSummary(task), detail: `/api/tasks/${task.id}` });
     }
     const match = url.pathname.match(/^\/api\/tasks\/([a-f0-9]+)(\/cancel|\/wait)?$/);
@@ -592,7 +651,7 @@ export function createControlServer(options = {}) {
       if (url.pathname.startsWith('/api/')) await handleApi(req, res, url);
       else serveStatic(req, res, url);
     } catch (error) {
-      if (!res.headersSent) sendError(res, error.statusCode || 500, 'request_error', error.message || 'Internal error');
+      if (!res.headersSent) sendJson(res, error.statusCode || 500, { error: { code: error.code || 'request_error', message: error.message || 'Internal error' } });
       else res.end();
     }
   });

@@ -71,7 +71,7 @@ if (only === 'all' || only === 'mac') {
 </dict></plist>\n`);
   const macSsh = ['-i', sshKey, '-o', 'BatchMode=yes', 'verity_a@100.76.152.114'];
   run('ssh', [...macSsh, 'mkdir -p ~/.glcacs ~/Library/LaunchAgents && chmod 700 ~/.glcacs']);
-  run('scp', ['-i', sshKey, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), `verity_a@100.76.152.114:${macDir}/`]);
+  run('scp', ['-i', sshKey, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), path.join(root, 'bridge', 'dsh-harness.mjs'), path.join(root, 'bridge', 'codex-store.mjs'), path.join(root, 'bridge', 'codex-app-pipe.mjs'), `verity_a@100.76.152.114:${macDir}/`]);
   run('scp', ['-i', sshKey, configFile, `verity_a@100.76.152.114:${macDir}/config.json`]);
   run('scp', ['-i', sshKey, plist, `verity_a@100.76.152.114:${macDir}/`]);
   const script = `set -eu
@@ -151,7 +151,7 @@ echo $! > "$DIR/bridge.pid"
   const androidSsh = ['-i', sshKey, '-o', 'BatchMode=yes', '-p', '8022', 'u0_a476@100.116.187.91'];
   const androidScp = ['-i', sshKey, '-P', '8022', '-o', 'BatchMode=yes'];
   run('ssh', [...androidSsh, `mkdir -p ${androidDir} ~/.termux/boot && chmod 700 ${androidDir}`]);
-  run('scp', [...androidScp, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
+  run('scp', [...androidScp, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), path.join(root, 'bridge', 'dsh-harness.mjs'), path.join(root, 'bridge', 'codex-store.mjs'), path.join(root, 'bridge', 'codex-app-pipe.mjs'), startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
   run('scp', [...androidScp, configFile, `u0_a476@100.116.187.91:${androidDir}/config.json`]);
   const script = `set -eu
 DIR="${androidDir}"

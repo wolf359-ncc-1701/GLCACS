@@ -6,6 +6,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { DshClient } from './dsh-client.mjs';
+import { CodexStore } from './codex-store.mjs';
+import { DshHarness } from './dsh-harness.mjs';
+import { CodexAppPipe, formatAppTurn } from './codex-app-pipe.mjs';
 
 const DEFAULT_CODEX_ARGS = [
   'exec',
@@ -21,6 +24,7 @@ export function defaultProfiles(platform = process.platform) {
   return {
     codex: {
       type: 'process',
+      adapter: 'codex',
       label: 'Codex',
       command: 'codex',
       args: [...DEFAULT_CODEX_ARGS],
@@ -129,6 +133,17 @@ export class BridgeAgent {
     }
     this.profiles = buildProfiles(this.config);
     this.dshClients = new Map();
+    this.dshHarnesses = new Map();
+    this.sessionQueues = new Map();
+    this.sessionActive = new Map();
+    this.taskSession = new Map();
+    this.sessionPrefs = new Map();
+    this.threadMutex = new Map();
+    this.fileBufferCache = new Map();
+    this._codexStore = null;
+    this._appPipe = null;
+    this.appPipeCheckedAt = 0;
+    this.appPipeAvailable = false;
     this.ws = null;
     this.shouldRun = false;
     this.reconnectDelay = 1000;
@@ -228,6 +243,8 @@ export class BridgeAgent {
         this.enqueue(msg.task);
       } else if (msg.type === 'task.cancel') {
         this.cancel(msg.id);
+      } else if (msg.type === 'harness.request') {
+        this.handleHarnessMessage(msg);
       }
     });
     ws.addEventListener('close', (event) => {
@@ -256,9 +273,44 @@ export class BridgeAgent {
     return process.platform;
   }
 
+  sessionLockKey(task) {
+    const isCodex = (task.agent || this.config.defaultAgent || 'codex') !== 'dsh';
+    if (!isCodex || task.kind !== 'agent') return null;
+    const ref = task.sessionId && task.sessionId !== '__new__' ? task.sessionId : (task.sessionTitle || '');
+    return ref ? `codex:${String(ref).trim().toLowerCase()}` : null;
+  }
+
   enqueue(task) {
     if (!task || !task.id) return;
     if (this.active.has(task.id) || this.pending.some((item) => item.id === task.id)) return;
+    for (const q of this.sessionQueues.values()) if (q.some((item) => item.id === task.id)) return;
+    const skey = this.sessionLockKey(task);
+    if (skey) {
+      const queue = this.sessionQueues.get(skey) || [];
+      if (queue.length >= 50) {
+        this.send({ type: 'task.result', id: task.id, status: 'failed', error: 'Session queue is full' });
+        return;
+      }
+      if ((task.mode || task.deliveryMode) === 'steer') {
+        const activeId = this.sessionActive.get(skey);
+        const activeRecord = activeId ? this.active.get(activeId) : null;
+        if (activeRecord?.isAppTurn && this.active.size < this.config.maxConcurrent) {
+          this.taskSession.set(task.id, null);
+          this.startRecord(task, null);
+          return;
+        }
+        queue.unshift(task);
+        if (activeRecord) {
+          activeRecord.termination = 'interrupted';
+          if (activeRecord.child) { activeRecord.controller.abort(); killProcessTree(activeRecord.child); }
+          activeRecord.wakeWait?.();
+        }
+      } else queue.push(task);
+      this.sessionQueues.set(skey, queue);
+      this.taskSession.set(task.id, skey);
+      this.pump();
+      return;
+    }
     if (this.pending.length >= 100) {
       this.send({ type: 'task.result', id: task.id, status: 'failed', error: 'Bridge queue is full' });
       return;
@@ -267,27 +319,46 @@ export class BridgeAgent {
     this.pump();
   }
 
+  startRecord(task, skey = null) {
+    if (this.active.has(task.id)) return;
+    const controller = new AbortController();
+    const record = { task, controller, child: null, termination: null, sessionKey: skey, lockKeys: new Set(skey ? [skey] : []), threadId: task.sessionId || '' };
+    this.active.set(task.id, record);
+    if (skey) this.sessionActive.set(skey, task.id);
+    this.runTask(record)
+      .catch((error) => {
+        if (controller.signal.aborted && !record.termination) record.termination = 'cancelled';
+        this.send({
+          type: 'task.result',
+          id: task.id,
+          status: controller.signal.aborted ? 'cancelled' : 'failed',
+          error: record.termination === 'interrupted' ? 'Interrupted by steer message' : (error.message || String(error)),
+          meta: { externalSessionId: record.threadId || task.sessionId || undefined }
+        });
+      })
+      .finally(() => {
+        this.active.delete(task.id);
+        for (const key of record.lockKeys) if (this.sessionActive.get(key) === task.id) this.sessionActive.delete(key);
+        this.taskSession.delete(task.id);
+        this.pump();
+        this.send({ type: 'profiles', profiles: this.profileInfo() });
+      });
+  }
+
   pump() {
     while (this.active.size < this.config.maxConcurrent && this.pending.length) {
       const task = this.pending.shift();
-      const controller = new AbortController();
-      const record = { task, controller, child: null, termination: null };
-      this.active.set(task.id, record);
-      this.runTask(record)
-        .catch((error) => {
-          this.send({
-            type: 'task.result',
-            id: task.id,
-            status: controller.signal.aborted ? 'cancelled' : 'failed',
-            error: error.message || String(error)
-          });
-        })
-        .finally(() => {
-          this.active.delete(task.id);
-          this.pump();
-          this.send({ type: 'profiles', profiles: this.profileInfo() });
-        });
+      this.startRecord(task, null);
     }
+    if (this.active.size >= this.config.maxConcurrent) return;
+    for (const [skey, queue] of this.sessionQueues) {
+      while (queue.length && this.active.size < this.config.maxConcurrent) {
+        if (this.sessionActive.has(skey)) break;
+        const task = queue.shift();
+        this.startRecord(task, skey);
+      }
+    }
+    for (const [key, q] of this.sessionQueues) if (!q.length) this.sessionQueues.delete(key);
   }
 
   cancel(id) {
@@ -295,19 +366,31 @@ export class BridgeAgent {
     if (pendingIndex >= 0) {
       this.pending.splice(pendingIndex, 1);
       this.send({ type: 'task.result', id, status: 'cancelled', error: 'Cancelled before start' });
+      this.pump();
       return;
+    }
+    for (const [skey, queue] of this.sessionQueues) {
+      const idx = queue.findIndex((task) => task.id === id);
+      if (idx >= 0) {
+        queue.splice(idx, 1);
+        this.send({ type: 'task.result', id, status: 'cancelled', error: 'Cancelled before start' });
+        this.pump();
+        return;
+      }
     }
     const record = this.active.get(id);
     if (!record) return;
     record.termination = 'cancelled';
-    record.controller.abort();
-    if (record.child) killProcessTree(record.child);
+    if (record.child) { record.controller.abort(); killProcessTree(record.child); }
+    record.wakeWait?.();
   }
 
   failInflight(reason) {
-    const pendingIds = this.pending.map((task) => task.id);
+    const pendingTasks = [...this.pending];
+    for (const q of this.sessionQueues.values()) pendingTasks.push(...q);
     this.pending = [];
-    for (const id of pendingIds) this.send({ type: 'task.result', id, status: 'failed', error: reason });
+    this.sessionQueues.clear();
+    for (const task of pendingTasks) this.send({ type: 'task.result', id: task.id, status: 'failed', error: reason });
     for (const [id, record] of this.active) {
       record.termination = 'failed';
       record.controller.abort();
@@ -330,10 +413,30 @@ export class BridgeAgent {
     const profile = this.profiles[profileName];
     if (!profile) throw new Error(`Unknown agent profile "${profileName}" on ${this.config.deviceId}`);
     if (profile.type === 'dsh') {
-      if (task.cwd && profile.allowTermuxCwdAsDshCwd !== true) {
-        // On Android, task.cwd is a Termux directory and is not valid inside DSH proot.
-      }
       const client = this.getDshClient(profileName, profile);
+      if ((task.files && task.files.length) || task.model || task.modelProvider) {
+        const harness = this.getDshHarness(profileName, profile);
+        const result = await harness.handle('messages.send', {
+          sessionId: task.sessionId || '',
+          text: task.prompt,
+          mode: task.mode || 'queue',
+          files: task.files || [],
+          model: task.model || '',
+          modelProvider: task.modelProvider || '',
+          reasoningEffort: task.reasoningEffort || '',
+          waitSec: Math.min(3600, task.timeoutSec || 900),
+          signal: record.controller.signal
+        });
+        this.send({
+          type: 'task.result',
+          id: task.id,
+          status: record.termination ? 'cancelled' : 'succeeded',
+          exitCode: 0,
+          summary: result.text || result.sessionId,
+          meta: { externalSessionId: result.sessionId, mode: result.mode }
+        });
+        return;
+      }
       const result = await client.runPrompt({
         prompt: task.prompt,
         sessionId: task.sessionId || '',
@@ -375,6 +478,7 @@ export class BridgeAgent {
   }
 
   runProcessProfile(record, profileName, profile) {
+    if (profileName === 'codex' || profile.adapter === 'codex') return this.runCodexTask(record, profileName, profile);
     const { task } = record;
     const executable = resolveExecutable(profile.command, this.config.extraPath);
     if (!executable) throw new Error(`Agent profile "${profileName}" executable not found: ${profile.command}`);
@@ -393,6 +497,501 @@ export class BridgeAgent {
       prompt: task.prompt,
       promptMode
     });
+  }
+
+  getCodexStore(profile = {}) {
+    if (!this._codexStore) this._codexStore = new CodexStore({ codexHome: profile.codexHome || this.config.codexHome || path.join(os.homedir(), '.codex') });
+    return this._codexStore;
+  }
+
+  getDshHarness(name, profile) {
+    if (!this.dshHarnesses.has(name)) {
+      const client = this.getDshClient(name, profile);
+      this.dshHarnesses.set(name, new DshHarness({
+        client,
+        readFile: (file) => this.fetchTaskFileBuffer(file),
+        ensureAuth: () => client.ensureAuth()
+      }));
+    }
+    return this.dshHarnesses.get(name);
+  }
+
+  httpOrigin() {
+    const u = new URL(this.config.serverUrl);
+    return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
+  }
+
+  async fetchTaskFileBuffer(file) {
+    if (file.fileId && this.fileBufferCache.has(file.fileId)) return this.fileBufferCache.get(file.fileId);
+    const id = file.fileId || '';
+    if (!/^[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid file reference: ${id}`);
+    const res = await fetch(`${this.httpOrigin()}/api/bridge-files/${id}`, {
+      headers: { Authorization: `Bearer ${this.config.token}` }
+    });
+    if (!res.ok) throw new Error(`Failed to download attachment ${file.name || id}: HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (this.fileBufferCache.size >= 20) this.fileBufferCache.delete(this.fileBufferCache.keys().next().value);
+    this.fileBufferCache.set(id, buf);
+    return buf;
+  }
+
+  cleanupFileCache() {
+    try {
+      const root = path.join(this.baseDir, 'file-cache');
+      const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+      for (const name of fs.readdirSync(root)) {
+        const full = path.join(root, name);
+        try { if (fs.statSync(full).mtimeMs < cutoff) fs.rmSync(full, { recursive: true, force: true }); } catch {}
+      }
+    } catch {}
+  }
+
+  async withThreadLock(key, fn) {
+    const prev = this.threadMutex.get(key) || Promise.resolve();
+    let unlock;
+    const cur = new Promise((resolve) => { unlock = resolve; });
+    const chain = prev.catch(() => {}).then(() => cur);
+    this.threadMutex.set(key, chain);
+    await prev.catch(() => {});
+    try { return await fn(); } finally {
+      unlock();
+      if (this.threadMutex.get(key) === chain) this.threadMutex.delete(key);
+    }
+  }
+
+  async runCodexTask(record, profileName, profile) {
+    const { task } = record;
+    const store = this.getCodexStore(profile);
+    const pref = this.sessionPrefs.get(task.sessionId) || {};
+    let sessionInfo = null;
+    const explicitSession = task.sessionId && task.sessionId !== '__new__' ? String(task.sessionId) : '';
+    if (explicitSession || task.sessionTitle) {
+      sessionInfo = await store.findSession(explicitSession || task.sessionTitle);
+      if (explicitSession && !sessionInfo) {
+        const rollout = store.locateRollout({ sessionId: explicitSession, rolloutPath: '' });
+        if (rollout) sessionInfo = { sessionId: explicitSession, cwd: '', model: '', rolloutPath: rollout };
+        else throw new Error(`Codex 历史对话不存在: ${explicitSession}`);
+      }
+    }
+    const resumeId = sessionInfo?.sessionId || '';
+    const cwd = this.resolveCwd(task.cwd || sessionInfo?.cwd || profile.defaultCwd, profile);
+    const lockKey = resumeId || `new:${task.id}`;
+    if (lockKey && record.sessionKey !== lockKey) {
+      const canonical = `codex:${lockKey.toLowerCase()}`;
+      record.lockKeys.add(canonical);
+      this.sessionActive.set(canonical, task.id);
+    }
+    return this.withThreadLock(lockKey, async () => {
+      let modelUsed = '';
+      let providerUsed = task.modelProvider || '';
+      if (task.model) {
+        const resolved = await store.resolveModel(task.model);
+        modelUsed = resolved.id || '';
+        if (!providerUsed) providerUsed = resolved.provider || '';
+      } else if (pref.model) {
+        modelUsed = pref.model;
+        providerUsed = providerUsed || pref.modelProvider || '';
+      }
+      record.threadId = resumeId || '';
+      const localFiles = [];
+      for (const file of task.files || []) {
+        const buf = await this.fetchTaskFileBuffer(file);
+        const dir = path.join(this.baseDir, 'file-cache', task.id);
+        fs.mkdirSync(dir, { recursive: true });
+        const safeName = String(file.name || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(-100) || 'file';
+        const localPath = path.join(dir, safeName);
+        fs.writeFileSync(localPath, buf);
+        localFiles.push({ ...file, localPath });
+      }
+      this.cleanupFileCache();
+      let prompt = task.prompt || (localFiles.length ? '请查看用户上传的附件并完成任务。' : '');
+      if (localFiles.length) {
+        prompt += `\n\n[用户随消息上传了以下附件，文件已保存在本机，请使用工具读取；图片也已通过图片参数附加：]\n${localFiles.map((f) => `- ${f.name} (${f.mimeType || 'unknown'}) -> ${f.localPath}`).join('\n')}`;
+      }
+      if (profile.useAppPipe !== false && (resumeId || !task.cwd) && await this.isAppPipeAvailable()) {
+        return this.runCodexViaAppPipe(record, profile, { resumeId, modelUsed, thinking: task.reasoningEffort || '', prompt, localFiles });
+      }
+      const approvalArgs = profile.approvalArgs || ['--approve-for-me'];
+      const modelArgs = [];
+      if (modelUsed) modelArgs.push('-m', modelUsed);
+      if (modelUsed && providerUsed) modelArgs.push('-c', `model_provider=${JSON.stringify(providerUsed)}`);
+      if (task.reasoningEffort) modelArgs.push('-c', `model_reasoning_effort=${JSON.stringify(task.reasoningEffort)}`);
+      const imageArgs = localFiles.filter((f) => (f.mimeType || '').startsWith('image/')).flatMap((f) => ['-i', f.localPath]);
+      const args = resumeId
+        ? ['exec', '--skip-git-repo-check', '--color', 'never', ...approvalArgs, 'resume', '--json', ...modelArgs, ...imageArgs, resumeId]
+        : ['exec', '--skip-git-repo-check', '--color', 'never', ...approvalArgs, '--json', '-C', cwd, ...modelArgs, ...imageArgs];
+      const finalArgs = [...(profile.commandPrefixArgs || []), ...args];
+      const executable = resolveExecutable(profile.command, this.config.extraPath);
+      if (!executable) throw new Error(`Codex executable not found: ${profile.command}`);
+      const state = { threadId: resumeId, events: [], lastAgentText: '', modelUsed: modelUsed || sessionInfo?.model || '' };
+      const result = await this.spawnCodexProcess(record, executable, finalArgs, cwd, prompt, state, profile);
+      this.send({
+        type: 'task.result',
+        id: task.id,
+        status: result.status,
+        exitCode: result.exitCode,
+        error: result.error || null,
+        summary: state.lastAgentText ? state.lastAgentText.slice(0, 8000) : '',
+        events: state.events.slice(0, 1000),
+        meta: {
+          externalSessionId: state.threadId || resumeId || undefined,
+          model: state.modelUsed || undefined,
+          modelProvider: providerUsed || undefined,
+          attachments: localFiles.map((f) => ({ name: f.name, size: f.size }))
+        }
+      });
+      return result;
+    });
+  }
+
+  getAppPipe() {
+    if (!this._appPipe) {
+      this._appPipe = new CodexAppPipe({
+        pipePath: this.config.codexAppPipePath || '',
+        getFallbackThreadId: async () => {
+          try { return (await this.getCodexStore().listSessions({ limit: 1 })).items[0]?.sessionId || ''; } catch { return ''; }
+        }
+      });
+    }
+    return this._appPipe;
+  }
+
+  async isAppPipeAvailable() {
+    if (this.appPipeCheckedAt && Date.now() - this.appPipeCheckedAt < 20_000) return this.appPipeAvailable;
+    try {
+      const tools = await this.getAppPipe().listTools();
+      this.appPipeAvailable = Array.isArray(tools) && tools.some((t) => t.name === 'send_message_to_thread');
+    } catch {
+      this.appPipeAvailable = false;
+      this.getAppPipe().toolsCache = null;
+    }
+    this.appPipeCheckedAt = Date.now();
+    return this.appPipeAvailable;
+  }
+
+  pipeSleep(ms, record) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, ms);
+      function done() { clearTimeout(timer); record.wakeWait = null; resolve(); }
+      record.wakeWait = done;
+    });
+  }
+
+  async runCodexViaAppPipe(record, profile, info) {
+    const { task } = record;
+    record.isAppTurn = true;
+    const { resumeId, modelUsed, thinking, prompt } = info;
+    const pipe = this.getAppPipe();
+    const validThinking = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(thinking) ? thinking : '';
+    const existingIds = new Set();
+    const existingItemIds = new Set();
+    let sessionId = resumeId || '';
+    let targetTurn = null;
+    let status = 'succeeded';
+    let error = null;
+    const sendDone = (st, errText, summary = '', events = []) => {
+      this.send({
+        type: 'task.result',
+        id: task.id,
+        status: st,
+        exitCode: st === 'succeeded' ? 0 : null,
+        error: errText || null,
+        summary,
+        events,
+        meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe', turnId: targetTurn?.id || undefined }
+      });
+    };
+    try {
+      if (sessionId) {
+        const before = await pipe.callTool('read_thread', { threadId: sessionId, includeTurns: true, includeOutputs: false, turnLimit: 10, itemLimit: 100, maxOutputCharsPerItem: 0 }, 30_000);
+        for (const t of before.turns || []) {
+          existingIds.add(t.id);
+          for (const it of t.items || []) if (it.id) existingItemIds.add(it.id);
+        }
+        record.threadId = sessionId;
+        this.send({ type: 'task.meta', id: task.id, meta: { externalSessionId: sessionId } });
+        this.send({ type: 'task.accepted', id: task.id });
+        await pipe.callTool('send_message_to_thread', {
+          threadId: sessionId, prompt,
+          ...(modelUsed ? { model: modelUsed } : {}),
+          ...(validThinking ? { thinking: validThinking } : {})
+        }, 60_000);
+      } else {
+        this.send({ type: 'task.accepted', id: task.id });
+        const createArgs = {
+          prompt,
+          target: { type: 'projectless' },
+          ...(task.sessionTitle ? { title: String(task.sessionTitle).slice(0, 80) } : {}),
+          ...(modelUsed ? { model: modelUsed } : {}),
+          ...(validThinking ? { thinking: validThinking } : {})
+        };
+        const created = await pipe.callTool('create_thread', createArgs, 120_000);
+        sessionId = created?.threadId || created?.id || created?.thread?.id || '';
+        const clientThreadId = created?.clientThreadId || (!sessionId && typeof created === 'string' ? created : '');
+        if (!sessionId && clientThreadId) {
+          const waited = await pipe.callTool('wait_threads', { targets: [{ clientThreadId }], timeoutMs: 120_000 }, 125_000);
+          sessionId = waited?.threads?.[0]?.threadId || waited?.results?.[0]?.threadId || waited?.[0]?.threadId || '';
+        }
+        if (!sessionId) throw new Error(`Codex create_thread returned no threadId: ${JSON.stringify(created).slice(0, 500)}`);
+        record.threadId = sessionId;
+        this.send({ type: 'task.meta', id: task.id, meta: { externalSessionId: sessionId } });
+      }
+    } catch (err) {
+      sendDone('failed', err.message || String(err));
+      return;
+    }
+
+    const deadline = Date.now() + (task.timeoutSec || 900) * 1000;
+    let progressNoted = false;
+    let trackedTurnId = '';
+    while (Date.now() < deadline) {
+      if (record.termination === 'interrupted' || record.termination === 'cancelled' || record.termination === 'failed') break;
+      try {
+        const rt = await pipe.callTool('read_thread', {
+          threadId: sessionId, includeTurns: true, includeOutputs: true, turnLimit: 6, itemLimit: 100, maxOutputCharsPerItem: 15_000
+        }, 30_000);
+        const turns = rt.turns || [];
+        if (!trackedTurnId) {
+          const found = turns.find((t) => (t.items || []).some((it) => it.id && !existingItemIds.has(it.id)))
+            || (!resumeId ? turns[0] : turns.find((t) => !existingIds.has(t.id)));
+          if (found) { trackedTurnId = found.id; targetTurn = found; }
+        } else {
+          targetTurn = turns.find((t) => t.id === trackedTurnId) || targetTurn;
+        }
+        if (targetTurn && !progressNoted) {
+          progressNoted = true;
+          this.send({ type: 'task.output', id: task.id, data: `[Codex App 已受理该对话回合（当前状态 ${targetTurn.status}）]\n` });
+        }
+        if (targetTurn && ['completed', 'failed', 'cancelled', 'error', 'interrupted'].includes(targetTurn.status)) break;
+      } catch (err) {
+        this.send({ type: 'task.output', id: task.id, data: `[App 状态查询重试] ${err.message}\n` });
+      }
+      await this.pipeSleep(2500, record);
+    }
+    if (record.termination === 'interrupted') {
+      sendDone('cancelled', 'Interrupted by steer message (App 中的上一回合可能仍在后台收尾)');
+      return;
+    }
+    if (record.termination === 'cancelled' || record.termination === 'failed') {
+      sendDone('cancelled', record.termination === 'cancelled' ? 'Cancelled by user' : 'Bridge connection lost');
+      return;
+    }
+    if (!targetTurn || !['completed', 'failed', 'cancelled', 'error', 'interrupted'].includes(targetTurn.status)) {
+      sendDone('timeout', `Codex App 回合超过 ${task.timeoutSec || 900}s 未完成`);
+      return;
+    }
+    const freshItems = (targetTurn.items || []).filter((it) => it.id && !existingItemIds.has(it.id));
+    const displayTurn = freshItems.length ? { ...targetTurn, items: freshItems } : targetTurn;
+    const displayFormatted = formatAppTurn(displayTurn);
+    if (displayFormatted.text) this.send({ type: 'task.output', id: task.id, data: displayFormatted.text + '\n' });
+    const assistantTexts = (displayTurn.items || []).filter((i) => i.type === 'agentMessage' && i.text).map((i) => i.text);
+    if (targetTurn.status !== 'completed') { status = targetTurn.status === 'cancelled' ? 'cancelled' : 'failed'; error = targetTurn.error?.message || `Codex App 回合结束状态：${targetTurn.status}`; }
+    sendDone(status, error, assistantTexts.slice(-1)[0] || displayFormatted.text.slice(0, 4000), displayFormatted.events);
+  }
+
+  emitCodexEvent(taskId, state, kind, text, extra = {}) {
+    const clean = String(text || '').trimEnd();
+    if (!clean) return;
+    if (kind === 'assistant') state.lastAgentText = state.lastAgentText ? `${state.lastAgentText}\n\n${clean}` : clean;
+    if (state.events.length < 1200) state.events.push({ kind, ...extra, ...(kind === 'assistant' ? { text: clean } : { summary: clean.slice(0, 2000) }) });
+    this.send({ type: 'task.output', id: taskId, data: clean + '\n' });
+  }
+
+  processCodexLine(line, taskId, state) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch {
+      this.send({ type: 'task.output', id: taskId, data: line + '\n' });
+      return;
+    }
+    const t = obj.type || obj.msg?.type || '';
+    const threadId = obj.thread_id || obj.threadId || (t === 'thread.started' ? obj.id : '');
+    if (threadId && t === 'thread.started') {
+      state.threadId = String(threadId);
+      this.send({ type: 'task.meta', id: taskId, meta: { externalSessionId: state.threadId } });
+      return;
+    }
+    const item = obj.item || (t.startsWith('item.') ? null : null) || obj.msg?.item || null;
+    if (item || obj.item) {
+      const it = item;
+      const itType = it.type || '';
+      const completed = !t || t.endsWith('completed') || t === 'item';
+      if (!completed && itType === 'agent_message') return;
+      if (itType === 'agent_message') {
+        this.emitCodexEvent(taskId, state, 'assistant', it.text || '', { itemId: it.id });
+      } else if (itType === 'reasoning' && completed) {
+        const text = Array.isArray(it.text) ? it.text.join('\n') : (it.text || '');
+        if (text && state.events.length < 1200) state.events.push({ kind: 'reasoning', text: text.slice(0, 2000) });
+      } else if (itType === 'command_execution' || itType === 'local_shell_call') {
+        if (!completed) return;
+        const cmd = it.command || it.cmd || '';
+        const out = it.aggregated_output ?? it.output ?? '';
+        const exit = it.exit_code ?? it.exitCode ?? '';
+        this.emitCodexEvent(taskId, state, 'tool', `[工具: shell] ${cmd}\n${String(out).trim()}\n(exit ${exit})`, { name: 'shell', command: cmd, exitCode: exit });
+      } else if (itType === 'mcp_tool_call' || itType === 'tool_call' || itType === 'function_call') {
+        if (!completed) return;
+        const name = it.tool || it.name || it.server || 'tool';
+        this.emitCodexEvent(taskId, state, 'tool', `[工具: ${name}] ${JSON.stringify(it.arguments ?? it.input ?? '').slice(0, 800)}\n${String(it.result?.content?.[0]?.text || it.output || it.status || '').slice(0, 4000)}`, { name });
+      } else if (itType === 'file_change') {
+        if (!completed) return;
+        this.emitCodexEvent(taskId, state, 'tool', `[文件变更] ${JSON.stringify(it.changes || it.paths || it.changes || '').slice(0, 1200)}`, { name: 'file_change' });
+      }
+      return;
+    }
+    if (t === 'turn.completed') return;
+    if (t === 'turn.failed' || t === 'error') {
+      const msg = obj.error?.message || obj.message || JSON.stringify(obj).slice(0, 2000);
+      this.send({ type: 'task.output', id: taskId, data: `[Codex 错误] ${msg}\n` });
+    }
+  }
+
+  spawnCodexProcess(record, command, args, cwd, prompt, state, profile = {}) {
+    const { task } = record;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let drainTimer = null;
+      let stdoutTail = '';
+      const finish = (status, exitCode = null, error = null) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (drainTimer) clearTimeout(drainTimer);
+        if (stdoutTail) { this.processCodexLine(stdoutTail, task.id, state); stdoutTail = ''; }
+        if (record.termination === 'interrupted') { status = 'cancelled'; error = 'Interrupted by steer message'; }
+        else if (record.termination === 'cancelled') { status = 'cancelled'; error = error || 'Cancelled by user'; }
+        else if (record.termination === 'failed') { status = 'failed'; error = error || 'Bridge connection lost'; }
+        else if (record.termination === 'timeout') { status = 'timeout'; error = `Task exceeded ${task.timeoutSec || 900}s timeout`; }
+        else if (exitCode !== 0) { status = 'failed'; error = error || `Codex exited with code ${exitCode}`; }
+        resolve({ status, exitCode: exitCode ?? (status === 'succeeded' ? 0 : null), error });
+      };
+      let child;
+      try {
+        child = spawn(command, args, {
+          cwd,
+          env: { ...process.env, ...(profile.env || {}) },
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          detached: process.platform !== 'win32'
+        });
+      } catch (error) { finish('failed', null, error.message); return; }
+      record.child = child;
+      this.send({ type: 'task.accepted', id: task.id });
+      timer = setTimeout(() => { record.termination = 'timeout'; killProcessTree(child); }, (task.timeoutSec || 900) * 1000);
+      child.stdout?.on('data', (chunk) => {
+        stdoutTail += chunk.toString('utf8');
+        const lines = stdoutTail.split(/\r?\n/);
+        stdoutTail = lines.pop() || '';
+        for (const line of lines) this.processCodexLine(line, task.id, state);
+      });
+      child.stderr?.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        const filtered = text.split(/\r?\n/).filter((l) => l.trim() && !l.includes('ignoring ') && !l.startsWith('warning: Codex is ignoring')).join('\n');
+        if (filtered) this.send({ type: 'task.output', id: task.id, data: filtered + '\n' });
+      });
+      child.stdin?.on('error', () => {});
+      child.on('error', (error) => finish('failed', null, error.message));
+      child.on('exit', (code) => { drainTimer = setTimeout(() => finish('succeeded', code, null), 1200); });
+      child.stdin?.end(prompt);
+    });
+  }
+
+  codexSessionState(payload = {}) {
+    const sid = String(payload.sessionId || '');
+    const skey = sid ? `codex:${sid.toLowerCase()}` : '';
+    const jobs = [];
+    for (const r of this.active.values()) {
+      if ((sid && (r.threadId === sid || r.task.sessionId === sid || r.lockKeys?.has(skey))) || (payload.taskId && r.task.id === payload.taskId)) {
+        jobs.push({ taskId: r.task.id, sessionId: r.threadId || r.task.sessionId, prompt: String(r.task.prompt || '').slice(0, 200), model: r.task.model || '' });
+      }
+    }
+    const queue = [];
+    for (const [key, items] of this.sessionQueues) {
+      for (const t of items) {
+        if (!sid || key === skey || t.sessionId === sid || t.sessionTitle === sid) queue.push({ itemId: t.id, taskId: t.id, prompt: String(t.prompt || '').slice(0, 200), mode: t.mode || 'queue' });
+      }
+    }
+    return { sessionId: sid, running: jobs.length > 0, activeTasks: jobs, queue, selectedModel: this.sessionPrefs.get(sid) || null };
+  }
+
+  isDshRequest(payload = {}) {
+    if (payload.agent) return payload.agent === 'dsh' || this.profiles[payload.agent]?.type === 'dsh';
+    return Boolean(this.profiles.dsh && this.platformName() === 'android');
+  }
+
+  async handleHarnessMessage(msg) {
+    const reply = (ok, data, error) => this.send({ type: 'harness.response', requestId: msg.requestId, ok, ...(ok ? { data } : { error }) });
+    try {
+      const action = String(msg.action || '');
+      const payload = msg.payload || {};
+      if (this.isDshRequest(payload)) {
+        const profile = this.profiles[payload.agent] || this.profiles.dsh;
+        const harness = this.getDshHarness(profile.name || 'dsh', profile);
+        const data = await harness.handle(action, payload);
+        reply(true, data);
+        return;
+      }
+      const store = this.getCodexStore(payload.profile || {});
+      switch (action) {
+        case 'sessions.list':
+          return reply(true, await store.listSessions(payload));
+        case 'sessions.history':
+          return reply(true, await store.readHistory(payload));
+        case 'sessions.create':
+          return reply(true, { sessionId: null, pendingCreation: true, cwd: payload.cwd || this.config.defaultCwd, model: payload.model || '', message: 'Codex creates the thread ID on the first message; omit sessionId and send the first message.' });
+        case 'models.list':
+          return reply(true, await store.listModels());
+        case 'models.select':
+        case 'sessions.model': {
+          const model = payload.model ? (await store.resolveModel(payload.model)).id : '';
+          const selection = { model, modelProvider: payload.modelProvider || '' };
+          if (payload.sessionId) this.sessionPrefs.set(payload.sessionId, selection);
+          return reply(true, { sessionId: payload.sessionId || '', ...selection, note: 'Applies on the next message sent to this session.' });
+        }
+        case 'sessions.state':
+          return reply(true, this.codexSessionState(payload));
+        case 'sessions.cancel': {
+          const ids = [];
+          for (const r of this.active.values()) {
+            if ((payload.taskId && r.task.id === payload.taskId) || (payload.sessionId && (r.threadId === payload.sessionId || r.task.sessionId === payload.sessionId || r.lockKeys?.has(`codex:${String(payload.sessionId).toLowerCase()}`)))) {
+              ids.push(r.task.id);
+              this.cancel(r.task.id);
+            }
+          }
+          return reply(true, { cancelled: ids, state: this.codexSessionState(payload) });
+        }
+        case 'queue.update': {
+          const itemId = String(payload.itemId || '');
+          const act = typeof payload.action === 'string' ? { kind: payload.action } : (payload.action || {});
+          const kind = act.kind || 'remove';
+          let targetTask = null;
+          for (const [key, items] of this.sessionQueues) {
+            const idx = items.findIndex((t) => t.id === itemId);
+            if (idx >= 0) {
+              targetTask = items[idx];
+              if (kind === 'remove' || kind === 'cancel') { this.cancel(itemId); }
+              else if (kind === 'edit') { targetTask.prompt = String(act.text ?? (Array.isArray(act.content) ? act.content.map((c) => c.text || '').join('\n') : act.content || '')); }
+              else if (kind === 'steer') { items.splice(idx, 1); targetTask.mode = 'steer'; this.enqueue(targetTask); }
+              break;
+            }
+          }
+          return reply(true, { updated: itemId, kind, found: Boolean(targetTask), state: this.codexSessionState(payload) });
+        }
+        case 'sessions.rename': {
+          if (!(await this.isAppPipeAvailable())) throw new Error('Codex App pipe is not available for rename');
+          return reply(true, await this.getAppPipe().callTool('set_thread_title', { threadId: payload.sessionId, title: String(payload.title || ''), source: 'codex' }));
+        }
+        case 'sessions.fork': {
+          if (!(await this.isAppPipeAvailable())) throw new Error('Codex App pipe is not available for fork');
+          return reply(true, await this.getAppPipe().callTool('fork_thread', { threadId: payload.sessionId }));
+        }
+        default:
+          throw new Error(`Unsupported Codex harness action: ${action}`);
+      }
+    } catch (error) {
+      reply(false, undefined, { code: error.code || 'harness_error', message: error.message || String(error) });
+    }
   }
 
   spawnAndReport(record, command, args, cwd, profile) {
@@ -451,6 +1050,7 @@ export class BridgeAgent {
         drainTimer = setTimeout(() => finish('succeeded', code, null), 1500);
       });
 
+      child.stdin?.on('error', () => {});
       if (profile.promptMode === 'stdin' && profile.prompt !== '') {
         child.stdin?.write(profile.prompt);
         if (!profile.prompt.endsWith('\n')) child.stdin?.write('\n');

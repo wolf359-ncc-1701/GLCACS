@@ -3,6 +3,7 @@ data/
 runtime/
 deploy/out/
 tools/
+file-cache/
 config.json
 *.log
 .env

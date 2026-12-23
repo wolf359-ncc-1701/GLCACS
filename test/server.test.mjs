@@ -111,7 +111,7 @@ test('BridgeAgent runs shell commands, custom agent profile, and enforces cwd ro
       dsh: null,
       agy: null
     }
-  });
+  }, { baseDir: dir });
   bridge.start();
   t.after(async () => { bridge.stop(); await control.close(); });
   await waitFor(() => bridge.ws?.readyState === 1 && [...control.server.listeners('connection')].length >= 0);

@@ -289,3 +289,51 @@ pre {
   .detail-meta { grid-template-columns: 1fr; }
   .output-block pre { min-height: 300px; }
 }
+.session-controls { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+.session-subhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }
+.session-subhead h3 { font-size: 13px; }
+.small-button {
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.small-button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
+.inline-action-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.inline-action-row input { min-width: 0; }
+.button-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.session-count { margin: 4px 0 0; font-size: 11px; }
+#files-input { padding: 5px; font-size: 12px; }
+.view-tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 16px; background: var(--surface-subtle); }
+.view-tab { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 9px 12px; font-weight: 600; color: var(--muted); }
+.view-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.session-history-panel { padding: 16px; min-width: 0; }
+.history-header { display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; }
+.history-status { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
+.session-transcript {
+  min-height: 420px;
+  max-height: 60vh;
+  overflow: auto;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.session-state-pre {
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  font-size: 11px;
+}
+.pending-questions { display: grid; gap: 10px; margin-top: 10px; }
+.question-card { border: 1px solid #e6c98a; background: var(--warn-soft); border-radius: 5px; padding: 10px; }
+.question-card h4 { color: var(--ink); margin-bottom: 4px; }
