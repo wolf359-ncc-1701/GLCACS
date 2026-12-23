@@ -216,6 +216,7 @@ test('Full bridge integration: history, file transfer, model resolution, resume,
   assert.ok(Number.isFinite(firstDone.resultMeta.performance.stages.completed));
   assert.ok(firstDone.events.some((e) => e.kind === 'assistant'));
   assert.ok(firstDone.events.some((e) => e.kind === 'timing'));
+  await waitFor(() => bridge.outbox.size === 0, 2000);
   const second = await sendMessage({ sessionId: firstDone.sessionId, text: '第二轮 resume' });
   const secondDone = (await (await fetch(`${base}/api/tasks/${second.taskId}/wait?timeoutSec=30`, { headers: h })).json()).task;
   assert.equal(secondDone.status, 'succeeded', secondDone.error);
@@ -339,4 +340,117 @@ test('App-pipe turn tracking handles steer merged into the same running turn ID'
   assert.ok(result.events.some((e) => e.kind === 'assistant' && e.text === 'MERGED_STEER_OK'));
   assert.ok(result.events.some((e) => e.kind === 'timing'));
   assert.ok(!result.summary.includes('old partial'));
+});
+test('Bridge persists active runs and terminal result outbox until server ack', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-bridge-runtime-'));
+  const runtimeDir = path.join(dir, 'runtime');
+  const config = { token: 'tok', deviceId: 'mac', serverUrl: 'ws://127.0.0.1:1/ws/bridge' };
+  const bridge = new BridgeAgent(config, { baseDir: dir, runtimeDir });
+  const task = {
+    id: 'task-outbox',
+    attemptId: 'a'.repeat(16),
+    runToken: 'b'.repeat(32),
+    sessionId: '',
+    prompt: 'persist result'
+  };
+  bridge.active.set(task.id, { task, status: 'running', threadId: 'session-outbox' });
+  bridge.persistActiveRuns();
+  const activeRuns = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'active-runs.json'), 'utf8'));
+  assert.equal(activeRuns.length, 1);
+  assert.equal(activeRuns[0].taskId, task.id);
+  assert.equal(activeRuns[0].status, 'running');
+  assert.equal(activeRuns[0].sessionId, 'session-outbox');
+
+  const delivered = bridge.send({
+    type: 'task.result',
+    id: task.id,
+    status: 'succeeded',
+    exitCode: 0,
+    finalAnswer: 'OUTBOX_FINAL_ANSWER',
+    finalAnswerSource: 'test.assistant_message'
+  });
+  assert.equal(delivered, false);
+  const outboxText = fs.readFileSync(path.join(runtimeDir, 'result-outbox.jsonl'), 'utf8');
+  const entry = JSON.parse(outboxText.trim());
+  assert.equal(entry.taskId, task.id);
+  assert.equal(entry.attemptId, task.attemptId);
+  assert.equal(entry.runToken, task.runToken);
+  assert.equal(entry.message.outboxId, entry.outboxId);
+  assert.equal(entry.message.finalAnswer, 'OUTBOX_FINAL_ANSWER');
+
+  const reloaded = new BridgeAgent(config, { baseDir: dir, runtimeDir });
+  assert.equal(reloaded.outbox.size, 1);
+  assert.equal(reloaded.orphanedRuns.length, 1);
+  assert.equal(reloaded.orphanedRuns[0].taskId, task.id);
+  assert.equal(reloaded.ackResult(entry.outboxId), true);
+  assert.equal(reloaded.outbox.size, 0);
+  assert.equal(fs.readFileSync(path.join(runtimeDir, 'result-outbox.jsonl'), 'utf8').trim(), '');
+  const reconciled = [];
+  reloaded.ws = { readyState: 1, send: (raw) => reconciled.push(JSON.parse(String(raw))) };
+  reloaded.handleReconcile([{
+    id: 'task-waiting',
+    attemptId: 'c'.repeat(16),
+    runToken: 'd'.repeat(32),
+    status: 'waiting_human',
+    waitingReason: 'approval'
+  }]);
+  const waitingState = reconciled.find((message) => message.id === 'task-waiting');
+  assert.equal(waitingState.type, 'task.state');
+  assert.equal(waitingState.status, 'waiting_human');
+  assert.equal(waitingState.reason, 'approval');
+});
+test('Bridge keeps Codex/DSH work running across control WS disconnect and persists its result', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-bridge-disconnect-'));
+  const runtimeDir = path.join(dir, 'runtime');
+  const dataDir = path.join(dir, 'data');
+  const control = createControlServer({
+    dataDir,
+    config: { host: '127.0.0.1', port: 0, publicBaseUrl: '', maxOutputChars: 100000, expectedDevices: [{ id: 'mac', label: 'Mac', aliases: ['mac'] }] },
+    secrets
+  });
+  const address = await control.listen(0, '127.0.0.1');
+  const bridge = new BridgeAgent({
+    serverUrl: `ws://127.0.0.1:${address.port}/ws/bridge`,
+    token: secrets.bridgeToken,
+    deviceId: 'mac',
+    name: 'Mac',
+    aliases: ['mac'],
+    defaultCwd: dir,
+    defaultAgent: 'slowagent',
+    maxConcurrent: 2,
+    profiles: {
+      slowagent: {
+        type: 'process',
+        label: 'Slow',
+        command: process.execPath,
+        args: ['-e', 'setTimeout(()=>process.stdout.write("SLOW_AGENT_DONE"), 350)'],
+        promptMode: 'none'
+      },
+      dsh: null,
+      agy: null
+    }
+  }, { baseDir: dir, runtimeDir });
+  let controlClosed = false;
+  t.after(async () => {
+    bridge.stop();
+    if (!controlClosed) await control.close();
+  });
+  bridge.start();
+  await waitFor(() => bridge.ws?.readyState === 1);
+  const base = `http://127.0.0.1:${address.port}`;
+  const headers = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  const created = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'slowagent', prompt: 'run while disconnected', timeoutSec: 10 })
+  })).json();
+  await waitFor(() => bridge.active.has(created.task.id));
+  controlClosed = true;
+  await control.close();
+  await waitFor(() => bridge.outbox.size === 1, 5000);
+  const entry = [...bridge.outbox.values()][0];
+  assert.equal(entry.taskId, created.task.id);
+  assert.equal(entry.message.status, 'succeeded');
+  assert.equal(entry.attemptId, created.task.attemptId);
+  assert.equal(entry.runToken, created.task.runToken);
+  assert.equal(fs.existsSync(path.join(runtimeDir, 'result-outbox.jsonl')), true);
 });

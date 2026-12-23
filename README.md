@@ -193,6 +193,10 @@ POST /api/tasks/<id>/cancel
 - `events`：结构化事件数组（工具调用、助手消息等）；列表接口只返回 `eventsCount`，详情接口返回完整数组。
 - `error`：失败原因或 `null`。命令任务只产生命令输出，不把 stdout 冒充 `finalAnswer`。
 
+任务同时携带 `attemptId` 与 `runToken`，服务端只接受匹配当前尝试的进度和终态。非终态包括 `queued`、`running`、`waiting_human`、`recovering`、`unknown`；控制服务或 bridge 断线时任务进入 `recovering`，恢复宽限期后仍无法确认则进入 `unknown`，不会直接标为 `failed`，迟到的真实结果仍可完成该任务。
+
+bridge 在本地 `runtime/active-runs.json` 保存活动任务摘要，终态先写入 `runtime/result-outbox.jsonl`，收到服务端 ack 后才删除。WebSocket 短断不会终止在途 Codex/DSH 回合；重连时通过 `activeRuns` 心跳和 `runs.reconcile` 对账。
+
 网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
 
 ## 测试与端到端检查

@@ -107,6 +107,7 @@ function setBadge(node, text, cls) {
 }
 const STATUS_TEXT = {
   online: '在线', offline: '离线', queued: '排队中', running: '运行中',
+  waiting_human: '等待人工', recovering: '恢复中', unknown: '状态未知',
   succeeded: '已完成', failed: '失败', cancelled: '已取消', timeout: '超时'
 };
 function deviceIcon(device) {
@@ -249,7 +250,7 @@ function renderTaskList() {
 }
 function renderDetail() {
   const task = state.selectedTask;
-  $('cancel-button').hidden = !task || !['queued', 'running'].includes(task.status);
+  $('cancel-button').hidden = !task || ['succeeded', 'failed', 'cancelled', 'timeout'].includes(task.status);
   $('copy-id-button').disabled = !task;
   const finalPanel = $('final-answer-panel');
   const finalPre = $('final-answer');
@@ -302,10 +303,14 @@ function renderDetail() {
     finalPanel.hidden = false;
     processTitle.textContent = '过程日志与工具调用';
     const answer = typeof task.finalAnswer === 'string' ? task.finalAnswer.trim() : '';
-    const waiting = task.status === 'queued' || task.status === 'running';
+    const waiting = ['queued', 'running', 'waiting_human', 'recovering', 'unknown'].includes(task.status);
     if (waiting) {
       finalPre.hidden = false;
-      finalPre.textContent = '任务执行中，完成后会在这里显示最终答复…';
+      finalPre.textContent = task.status === 'waiting_human'
+        ? '任务正在等待人工处理，完成后会在这里显示最终答复…'
+        : task.status === 'recovering' || task.status === 'unknown'
+          ? '正在等待桥接恢复并确认任务状态…'
+          : '任务执行中，完成后会在这里显示最终答复…';
       finalEmpty.hidden = true;
       finalSource.textContent = '';
       copyFinal.disabled = true;

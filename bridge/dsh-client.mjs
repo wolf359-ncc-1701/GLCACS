@@ -326,8 +326,8 @@ export class DshClient {
         const note = `[DSH paused and is waiting for input${pending ? `: ${pending}` : ''}. Reuse session ${activeSession} to continue.]`;
         onOutput(`${note}\n`);
         return {
-          status: 'succeeded',
-          exitCode: 0,
+          status: 'waiting_human',
+          exitCode: null,
           sessionId: activeSession,
           summary: [...seenTexts, note].join('\n\n'),
           meta: { ...meta, stopReason: 'input-required' },

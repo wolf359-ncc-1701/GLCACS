@@ -54,29 +54,30 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
     const msg = JSON.parse(String(raw));
     messages.push(msg);
     if (msg.type === 'task.start') {
+      const attempt = { attemptId: msg.task.attemptId, runToken: msg.task.runToken };
       setTimeout(() => {
-        ws.send(JSON.stringify({ type: 'task.accepted', id: msg.task.id }));
-        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'first ' }));
-        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'second' }));
+        ws.send(JSON.stringify({ type: 'task.accepted', id: msg.task.id, ...attempt }));
+        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, ...attempt, data: 'first ' }));
+        ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, ...attempt, data: 'second' }));
         if (msg.task.prompt === 'fail agent') {
           ws.send(JSON.stringify({
-            type: 'task.result', id: msg.task.id, status: 'failed', exitCode: 1, error: 'agent failed',
+            type: 'task.result', id: msg.task.id, ...attempt, status: 'failed', exitCode: 1, error: 'agent failed',
             finalAnswer: 'SHOULD_NOT_BE_FINAL', finalAnswerSource: 'test.failed', events: []
           }));
         } else if (msg.task.prompt === 'missing source') {
           ws.send(JSON.stringify({
-            type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0,
+            type: 'task.result', id: msg.task.id, ...attempt, status: 'succeeded', exitCode: 0,
             finalAnswer: 'ANSWER_WITHOUT_SOURCE', events: []
           }));
         } else if (msg.task.kind === 'agent') {
           ws.send(JSON.stringify({
-            type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0,
+            type: 'task.result', id: msg.task.id, ...attempt, status: 'succeeded', exitCode: 0,
             finalAnswer: 'AGENT_FINAL_OK', finalAnswerSource: 'test.assistant_message',
             finalAnswerMeta: { adapter: 'test', itemId: 'msg-1' },
             events: [{ kind: 'assistant', text: 'AGENT_FINAL_OK' }, { kind: 'tool', name: 'shell' }]
           }));
         } else {
-          ws.send(JSON.stringify({ type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0 }));
+          ws.send(JSON.stringify({ type: 'task.result', id: msg.task.id, ...attempt, status: 'succeeded', exitCode: 0 }));
         }
       }, 20);
     }
@@ -153,6 +154,152 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   });
   assert.equal(offline.status, 409);
   ws.close();
+});
+test('Server restart keeps active tasks recovering and reconciles matching attempts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-recover-restart-'));
+  const config = { ...testConfig(), recoveryGraceMs: 5000 };
+  const headers = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  let control = createControlServer({ dataDir: dir, config, secrets });
+  let address = await control.listen(0, '127.0.0.1');
+  let base = `http://127.0.0.1:${address.port}`;
+  const ws1 = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const firstMessages = [];
+  let startedTask = null;
+  ws1.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    firstMessages.push(msg);
+    if (msg.type === 'task.start') startedTask = msg.task;
+  });
+  ws1.on('open', () => ws1.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => firstMessages.some((m) => m.type === 'hello.ack'));
+  const created = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', prompt: 'survive restart' })
+  })).json();
+  await waitFor(() => startedTask?.id === created.task.id);
+  assert.match(startedTask.attemptId, /^[a-f0-9]{16}$/);
+  assert.match(startedTask.runToken, /^[a-f0-9]{32}$/);
+  ws1.send(JSON.stringify({
+    type: 'task.result', id: created.task.id, attemptId: '0000000000000000', runToken: '0'.repeat(32),
+    outboxId: 'stale-outbox', status: 'succeeded', finalAnswer: 'STALE_RESULT', finalAnswerSource: 'test.assistant'
+  }));
+  await waitFor(() => firstMessages.some((m) => m.type === 'task.result.ack' && m.stale === true));
+  assert.equal((await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task.status, 'queued');
+  ws1.send(JSON.stringify({
+    type: 'task.accepted', id: created.task.id, attemptId: startedTask.attemptId, runToken: startedTask.runToken
+  }));
+  let running;
+  for (let i = 0; i < 50; i++) {
+    running = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+    if (running.status === 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.equal(running.status, 'running');
+  await control.close();
+  control = createControlServer({ dataDir: dir, config, secrets });
+  address = await control.listen(0, '127.0.0.1');
+  base = `http://127.0.0.1:${address.port}`;
+  const recovered = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+  assert.equal(recovered.status, 'recovering');
+  assert.equal(recovered.recoveryFrom, 'running');
+  assert.equal(recovered.attemptId, startedTask.attemptId);
+  const ws2 = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const secondMessages = [];
+  ws2.on('message', (raw) => secondMessages.push(JSON.parse(String(raw))));
+  ws2.on('open', () => ws2.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: [],
+    activeRuns: [{ taskId: created.task.id, attemptId: startedTask.attemptId, runToken: startedTask.runToken, status: 'running' }]
+  })));
+  await waitFor(() => secondMessages.some((m) => m.type === 'hello.ack'));
+  let reconciled;
+  for (let i = 0; i < 50; i++) {
+    reconciled = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+    if (reconciled.status === 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.equal(reconciled.status, 'running');
+  assert.equal(reconciled.recoveryFrom, null);
+  ws2.send(JSON.stringify({
+    type: 'task.result', id: created.task.id, attemptId: startedTask.attemptId, runToken: startedTask.runToken,
+    outboxId: 'final-outbox', status: 'succeeded', finalAnswer: 'RESTART_RECOVERED_OK', finalAnswerSource: 'test.assistant'
+  }));
+  await waitFor(() => secondMessages.some((m) => m.type === 'task.result.ack' && m.ok === true));
+  const completed = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+  assert.equal(completed.status, 'succeeded');
+  assert.equal(completed.finalAnswer, 'RESTART_RECOVERED_OK');
+  ws2.close();
+  await control.close();
+});
+test('Bridge disconnect uses recovering, waiting_human and unknown without losing late results', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-recover-unknown-'));
+  const config = { ...testConfig(), recoveryGraceMs: 120 };
+  const control = createControlServer({ dataDir: dir, config, secrets });
+  const address = await control.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${address.port}`;
+  const headers = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  let ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const firstMessages = [];
+  let startedTask = null;
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    firstMessages.push(msg);
+    if (msg.type === 'task.start') startedTask = msg.task;
+  });
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => firstMessages.some((m) => m.type === 'hello.ack'));
+  const created = await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'dsh', prompt: 'need human approval' })
+  })).json();
+  await waitFor(() => startedTask?.id === created.task.id);
+  const attempt = { attemptId: startedTask.attemptId, runToken: startedTask.runToken };
+  ws.send(JSON.stringify({ type: 'task.accepted', id: created.task.id, ...attempt }));
+  ws.send(JSON.stringify({ type: 'task.state', id: created.task.id, ...attempt, status: 'waiting_human', reason: 'approval' }));
+  let task;
+  for (let i = 0; i < 50; i++) {
+    task = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+    if (task.status === 'waiting_human') break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.equal(task.status, 'waiting_human');
+  assert.equal(task.waitingReason, 'approval');
+  ws.close();
+  for (let i = 0; i < 50; i++) {
+    task = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+    if (task.status === 'recovering') break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(task.status, 'recovering');
+  assert.equal(task.recoveryFrom, 'waiting_human');
+  for (let i = 0; i < 80; i++) {
+    task = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+    if (task.status === 'unknown') break;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.equal(task.status, 'unknown');
+  assert.equal(task.finishedAt, null);
+  assert.equal(task.unknownReason, 'bridge_disconnected');
+  ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const secondMessages = [];
+  ws.on('message', (raw) => secondMessages.push(JSON.parse(String(raw))));
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => secondMessages.some((m) => m.type === 'hello.ack'));
+  ws.send(JSON.stringify({
+    type: 'task.result', id: created.task.id, ...attempt, outboxId: 'late-result',
+    status: 'succeeded', finalAnswer: 'LATE_RESULT_ACCEPTED', finalAnswerSource: 'test.assistant'
+  }));
+  await waitFor(() => secondMessages.some((m) => m.type === 'task.result.ack' && m.ok === true));
+  task = (await (await fetch(`${base}/api/tasks/${created.task.id}`, { headers })).json()).task;
+  assert.equal(task.status, 'succeeded');
+  assert.equal(task.finalAnswer, 'LATE_RESULT_ACCEPTED');
+  ws.close();
+  await control.close();
 });
 test('BridgeAgent runs shell commands, custom agent profile, and enforces cwd roots', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-bridge-'));

@@ -163,6 +163,7 @@ export class BridgeAgent {
     this.appPipeAvailable = false;
     this.ws = null;
     this.shouldRun = false;
+    this.stopping = false;
     this.reconnectDelay = 1000;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
@@ -170,6 +171,12 @@ export class BridgeAgent {
     this.pending = [];
     this.active = new Map();
     this.WebSocketImpl = options.WebSocketImpl || globalThis.WebSocket;
+    this.runtimeDir = options.runtimeDir || path.join(this.baseDir, 'runtime');
+    this.activeRunsFile = path.join(this.runtimeDir, 'active-runs.json');
+    this.outboxFile = path.join(this.runtimeDir, 'result-outbox.jsonl');
+    this.outbox = new Map();
+    this.orphanedRuns = [];
+    this.loadRuntimeState();
   }
 
   profileSessionPath(profile) {
@@ -187,6 +194,138 @@ export class BridgeAgent {
       }));
     }
     return this.dshClients.get(name);
+  }
+
+  ensureRuntimeDir() {
+    fs.mkdirSync(this.runtimeDir, { recursive: true });
+    try { fs.chmodSync(this.runtimeDir, 0o700); } catch {}
+  }
+
+  loadRuntimeState() {
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.activeRunsFile, 'utf8'));
+      this.orphanedRuns = Array.isArray(saved) ? saved.slice(0, 200) : [];
+    } catch {}
+    try {
+      const lines = fs.readFileSync(this.outboxFile, 'utf8').split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        try {
+          const entry = JSON.parse(line);
+          if (entry?.outboxId && entry?.message) this.outbox.set(entry.outboxId, entry);
+        } catch {}
+      }
+    } catch {}
+  }
+
+  persistActiveRuns() {
+    const runs = this.activeRunSummaries();
+    const temp = `${this.activeRunsFile}.${process.pid}.tmp`;
+    try {
+      this.ensureRuntimeDir();
+      fs.writeFileSync(temp, JSON.stringify(runs, null, 2), { mode: 0o600 });
+      fs.renameSync(temp, this.activeRunsFile);
+      try { fs.chmodSync(this.activeRunsFile, 0o600); } catch {}
+    } catch {}
+  }
+
+  persistOutbox() {
+    const temp = `${this.outboxFile}.${process.pid}.tmp`;
+    try {
+      this.ensureRuntimeDir();
+      const content = [...this.outbox.values()].map((entry) => JSON.stringify(entry)).join('\n');
+      fs.writeFileSync(temp, content ? `${content}\n` : '', { mode: 0o600 });
+      fs.renameSync(temp, this.outboxFile);
+      try { fs.chmodSync(this.outboxFile, 0o600); } catch {}
+    } catch {}
+  }
+
+  findTaskContext(taskId) {
+    const record = this.active.get(taskId);
+    if (record) return { task: record.task, record };
+    const pending = this.pending.find((task) => task.id === taskId);
+    if (pending) return { task: pending, record: null };
+    for (const items of this.sessionQueues.values()) {
+      const queued = items.find((task) => task.id === taskId);
+      if (queued) return { task: queued, record: null };
+    }
+    return null;
+  }
+
+  activeRunSummaries() {
+    const seen = new Set();
+    const runs = [];
+    const add = (task, status, record = null) => {
+      if (!task || seen.has(task.id)) return;
+      seen.add(task.id);
+      runs.push({
+        taskId: task.id,
+        attemptId: task.attemptId || '',
+        runToken: task.runToken || '',
+        status,
+        sessionId: record?.threadId || task.sessionId || '',
+        updatedAt: new Date().toISOString()
+      });
+    };
+    for (const task of this.pending) add(task, 'queued');
+    for (const items of this.sessionQueues.values()) for (const task of items) add(task, 'queued');
+    for (const record of this.active.values()) add(record.task, record.status || 'running', record);
+    return runs;
+  }
+
+  attachAttempt(message) {
+    if (!message || !message.id || !['task.accepted', 'task.output', 'task.meta', 'task.state', 'task.result'].includes(message.type)) return message;
+    const context = this.findTaskContext(message.id);
+    if (!context) return message;
+    const enriched = { ...message };
+    if (!enriched.attemptId && context.task.attemptId) enriched.attemptId = context.task.attemptId;
+    if (!enriched.runToken && context.task.runToken) enriched.runToken = context.task.runToken;
+    if (enriched.type === 'task.accepted' && context.record) {
+      context.record.status = 'running';
+      this.persistActiveRuns();
+    } else if (enriched.type === 'task.state' && context.record && enriched.status) {
+      context.record.status = enriched.status;
+      this.persistActiveRuns();
+    }
+    return enriched;
+  }
+
+  sendRaw(message) {
+    if (this.ws && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify(message));
+      return true;
+    }
+    return false;
+  }
+
+  queueResult(message) {
+    const enriched = this.attachAttempt({ ...message });
+    const outboxId = enriched.outboxId || crypto.randomUUID();
+    const entry = {
+      outboxId,
+      taskId: String(enriched.id || ''),
+      attemptId: enriched.attemptId || '',
+      runToken: enriched.runToken || '',
+      createdAt: new Date().toISOString(),
+      message: { ...enriched, outboxId }
+    };
+    this.outbox.set(outboxId, entry);
+    try {
+      this.ensureRuntimeDir();
+      fs.appendFileSync(this.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      try { fs.chmodSync(this.outboxFile, 0o600); } catch {}
+    } catch {}
+    return this.sendRaw(entry.message);
+  }
+
+  flushOutbox() {
+    for (const entry of this.outbox.values()) this.sendRaw(entry.message);
+  }
+
+  ackResult(outboxId) {
+    const key = String(outboxId || '');
+    if (!key || !this.outbox.delete(key)) return false;
+    this.persistOutbox();
+    return true;
   }
 
   profileInfo() {
@@ -216,19 +355,94 @@ export class BridgeAgent {
   }
 
   send(message) {
-    if (this.ws && this.ws.readyState === 1) {
-      this.ws.send(JSON.stringify(message));
-      return true;
-    }
-    return false;
+    if (this.stopping) return false;
+    const enriched = this.attachAttempt(message);
+    if (enriched?.type === 'task.result' && !enriched.outboxId) return this.queueResult(enriched);
+    return this.sendRaw(enriched);
   }
 
   start() {
     if (!this.WebSocketImpl) throw new Error('Node >=22 with global WebSocket is required');
     this.shouldRun = true;
+    this.stopping = false;
+    this.persistActiveRuns();
     this.connect();
-    this.heartbeatTimer = setInterval(() => this.send({ type: 'ping', time: Date.now() }), 20_000);
+    this.heartbeatTimer = setInterval(() => this.send({
+      type: 'ping',
+      time: Date.now(),
+      activeRuns: this.activeRunSummaries()
+    }), 20_000);
     this.presenceTimer = setInterval(() => this.send({ type: 'profiles', profiles: this.profileInfo() }), 15_000);
+  }
+
+  reportOrphanedRuns() {
+    if (!this.orphanedRuns.length || !this.ws || this.ws.readyState !== 1) return;
+    const remaining = [];
+    for (const run of this.orphanedRuns) {
+      const sent = this.sendRaw({
+        type: 'task.state',
+        id: run.taskId,
+        attemptId: run.attemptId || '',
+        runToken: run.runToken || '',
+        status: 'unknown',
+        reason: 'bridge_restarted',
+        error: 'Bridge restarted before task completion was confirmed',
+        meta: run.sessionId ? { externalSessionId: run.sessionId } : undefined
+      });
+      if (!sent) remaining.push(run);
+    }
+    this.orphanedRuns = remaining;
+  }
+
+  handleReconcile(tasks = []) {
+    for (const task of tasks) {
+      if (!task?.id) continue;
+      const context = this.findTaskContext(task.id);
+      if (context) {
+        const status = context.record?.status || 'queued';
+        this.send({
+          type: 'task.state',
+          id: task.id,
+          status,
+          meta: context.record?.threadId ? { externalSessionId: context.record.threadId } : undefined
+        });
+        continue;
+      }
+      const queuedResult = [...this.outbox.values()].some((entry) =>
+        entry.taskId === task.id
+        && entry.attemptId === task.attemptId
+        && entry.runToken === task.runToken
+      );
+      if (queuedResult) {
+        this.flushOutbox();
+        continue;
+      }
+      if (task.status === 'queued' || (task.status === 'recovering' && task.recoveryFrom === 'queued')) {
+        this.enqueue(task);
+        continue;
+      }
+      if (task.status === 'waiting_human' || (task.status === 'recovering' && task.recoveryFrom === 'waiting_human')) {
+        this.send({
+          type: 'task.state',
+          id: task.id,
+          attemptId: task.attemptId,
+          runToken: task.runToken,
+          status: 'waiting_human',
+          reason: task.waitingReason || 'waiting_for_human'
+        });
+        continue;
+      }
+      this.send({
+        type: 'task.state',
+        id: task.id,
+        attemptId: task.attemptId,
+        runToken: task.runToken,
+        status: 'unknown',
+        reason: 'bridge_run_not_found',
+        error: 'Bridge reconnected but has no active record for this attempt'
+      });
+    }
+    this.flushOutbox();
   }
 
   connect() {
@@ -247,7 +461,9 @@ export class BridgeAgent {
         platform: this.platformName(),
         aliases: this.config.aliases || [],
         defaultCwd: this.config.defaultCwd || '',
-        profiles: this.profileInfo()
+        profiles: this.profileInfo(),
+        activeRuns: this.activeRunSummaries(),
+        orphanedRuns: this.orphanedRuns
       }));
     });
     ws.addEventListener('message', (event) => {
@@ -256,10 +472,16 @@ export class BridgeAgent {
       if (msg.type === 'hello.ack' && msg.ok) {
         this.reconnectDelay = 1000;
         console.log(`[bridge] connected to ${this.config.serverUrl} as ${this.config.deviceId}`);
+        this.flushOutbox();
+        this.reportOrphanedRuns();
       } else if (msg.type === 'task.start') {
         this.enqueue(msg.task);
       } else if (msg.type === 'task.cancel') {
         this.cancel(msg.id);
+      } else if (msg.type === 'task.result.ack') {
+        this.ackResult(msg.outboxId);
+      } else if (msg.type === 'runs.reconcile') {
+        this.handleReconcile(msg.tasks || []);
       } else if (msg.type === 'harness.request') {
         this.handleHarnessMessage(msg);
       }
@@ -268,7 +490,6 @@ export class BridgeAgent {
       if (this.ws !== ws) return;
       this.ws = null;
       if (event.code === 4401) console.error('[bridge] authentication rejected by control server');
-      this.failInflight('Bridge connection lost');
       this.scheduleReconnect(opened ? 1000 : this.reconnectDelay);
     });
     ws.addEventListener('error', () => {
@@ -301,11 +522,29 @@ export class BridgeAgent {
     if (!task || !task.id) return;
     if (this.active.has(task.id) || this.pending.some((item) => item.id === task.id)) return;
     for (const q of this.sessionQueues.values()) if (q.some((item) => item.id === task.id)) return;
+    const hasResult = [...this.outbox.values()].some((entry) =>
+      entry.taskId === task.id
+      && entry.attemptId === task.attemptId
+      && entry.runToken === task.runToken
+    );
+    if (hasResult) {
+      this.flushOutbox();
+      return;
+    }
+    const orphaned = this.orphanedRuns.find((run) =>
+      run.taskId === task.id
+      && run.attemptId === task.attemptId
+      && run.runToken === task.runToken
+    );
+    if (orphaned) {
+      this.reportOrphanedRuns();
+      return;
+    }
     const skey = this.sessionLockKey(task);
     if (skey) {
       const queue = this.sessionQueues.get(skey) || [];
       if (queue.length >= 50) {
-        this.send({ type: 'task.result', id: task.id, status: 'failed', error: 'Session queue is full' });
+        this.send({ type: 'task.result', id: task.id, attemptId: task.attemptId, runToken: task.runToken, status: 'failed', error: 'Session queue is full' });
         return;
       }
       if ((task.mode || task.deliveryMode) === 'steer') {
@@ -325,23 +564,27 @@ export class BridgeAgent {
       } else queue.push(task);
       this.sessionQueues.set(skey, queue);
       this.taskSession.set(task.id, skey);
+      this.persistActiveRuns();
       this.pump();
       return;
     }
     if (this.pending.length >= 100) {
-      this.send({ type: 'task.result', id: task.id, status: 'failed', error: 'Bridge queue is full' });
+      this.send({ type: 'task.result', id: task.id, attemptId: task.attemptId, runToken: task.runToken, status: 'failed', error: 'Bridge queue is full' });
       return;
     }
     this.pending.push(task);
+    this.persistActiveRuns();
     this.pump();
   }
 
   startRecord(task, skey = null) {
     if (this.active.has(task.id)) return;
     const controller = new AbortController();
-    const record = { task, controller, child: null, termination: null, sessionKey: skey, lockKeys: new Set(skey ? [skey] : []), threadId: task.sessionId || '' };
+    const record = { task, controller, child: null, termination: null, status: 'queued', sessionKey: skey, lockKeys: new Set(skey ? [skey] : []), threadId: task.sessionId || '' };
     this.active.set(task.id, record);
     if (skey) this.sessionActive.set(skey, task.id);
+    this.persistActiveRuns();
+    this.send({ type: 'task.accepted', id: task.id });
     this.runTask(record)
       .catch((error) => {
         if (controller.signal.aborted && !record.termination) record.termination = 'cancelled';
@@ -357,6 +600,7 @@ export class BridgeAgent {
         this.active.delete(task.id);
         for (const key of record.lockKeys) if (this.sessionActive.get(key) === task.id) this.sessionActive.delete(key);
         this.taskSession.delete(task.id);
+        if (!this.stopping) this.persistActiveRuns();
         this.pump();
         this.send({ type: 'profiles', profiles: this.profileInfo() });
       });
@@ -381,16 +625,18 @@ export class BridgeAgent {
   cancel(id) {
     const pendingIndex = this.pending.findIndex((task) => task.id === id);
     if (pendingIndex >= 0) {
-      this.pending.splice(pendingIndex, 1);
-      this.send({ type: 'task.result', id, status: 'cancelled', error: 'Cancelled before start' });
+      const [removed] = this.pending.splice(pendingIndex, 1);
+      this.send({ type: 'task.result', id, attemptId: removed.attemptId, runToken: removed.runToken, status: 'cancelled', error: 'Cancelled before start' });
+      this.persistActiveRuns();
       this.pump();
       return;
     }
     for (const [skey, queue] of this.sessionQueues) {
       const idx = queue.findIndex((task) => task.id === id);
       if (idx >= 0) {
-        queue.splice(idx, 1);
-        this.send({ type: 'task.result', id, status: 'cancelled', error: 'Cancelled before start' });
+        const [removed] = queue.splice(idx, 1);
+        this.send({ type: 'task.result', id, attemptId: removed.attemptId, runToken: removed.runToken, status: 'cancelled', error: 'Cancelled before start' });
+        this.persistActiveRuns();
         this.pump();
         return;
       }
@@ -400,20 +646,6 @@ export class BridgeAgent {
     record.termination = 'cancelled';
     if (record.child) { record.controller.abort(); killProcessTree(record.child); }
     record.wakeWait?.();
-  }
-
-  failInflight(reason) {
-    const pendingTasks = [...this.pending];
-    for (const q of this.sessionQueues.values()) pendingTasks.push(...q);
-    this.pending = [];
-    this.sessionQueues.clear();
-    for (const task of pendingTasks) this.send({ type: 'task.result', id: task.id, status: 'failed', error: reason });
-    for (const [id, record] of this.active) {
-      record.termination = 'failed';
-      record.controller.abort();
-      if (record.child) killProcessTree(record.child);
-      this.send({ type: 'task.result', id, status: 'failed', error: reason });
-    }
   }
 
   resolveCwd(requested, profile = {}) {
@@ -444,6 +676,16 @@ export class BridgeAgent {
           waitSec: Math.min(3600, task.timeoutSec || 900),
           signal: record.controller.signal
         });
+        if (result.stopReason === 'input-required' || result.finalAnswerMeta?.reason === 'input_required') {
+          this.send({
+            type: 'task.state',
+            id: task.id,
+            status: 'waiting_human',
+            reason: result.reason || 'input-required',
+            meta: { externalSessionId: result.sessionId }
+          });
+          return;
+        }
         this.send({
           type: 'task.result',
           id: task.id,
@@ -466,6 +708,16 @@ export class BridgeAgent {
         signal: record.controller.signal,
         onOutput: (data) => this.send({ type: 'task.output', id: task.id, data })
       });
+      if (result.status === 'waiting_human' || result.finalAnswerMeta?.reason === 'input_required') {
+        this.send({
+          type: 'task.state',
+          id: task.id,
+          status: 'waiting_human',
+          reason: result.finalAnswerMeta?.reason || 'input-required',
+          meta: result.meta || (result.sessionId ? { externalSessionId: result.sessionId } : null)
+        });
+        return;
+      }
       this.send({
         type: 'task.result',
         id: task.id,
@@ -907,6 +1159,11 @@ export class BridgeAgent {
     const threadId = obj.thread_id || obj.threadId || (t === 'thread.started' ? obj.id : '');
     if (threadId && t === 'thread.started') {
       state.threadId = String(threadId);
+      const record = this.active.get(taskId);
+      if (record) {
+        record.threadId = state.threadId;
+        this.persistActiveRuns();
+      }
       this.send({ type: 'task.meta', id: taskId, meta: { externalSessionId: state.threadId } });
       return;
     }
@@ -1161,13 +1418,20 @@ export class BridgeAgent {
 
   stop() {
     this.shouldRun = false;
+    this.stopping = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.presenceTimer) clearInterval(this.presenceTimer);
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
     this.presenceTimer = null;
-    this.failInflight('Bridge stopped');
+    for (const record of this.active.values()) {
+      record.termination = 'shutdown';
+      record.controller.abort();
+      if (record.child) killProcessTree(record.child);
+      record.wakeWait?.();
+    }
+    this.persistActiveRuns();
     if (this.ws) try { this.ws.close(); } catch {}
     this.ws = null;
   }
@@ -1176,7 +1440,9 @@ export class BridgeAgent {
 export function loadBridgeConfig(configPath) {
   const resolved = path.resolve(configPath);
   const config = JSON.parse(fs.readFileSync(resolved, 'utf8').replace(/^\uFEFF/, ''));
-  return { config, baseDir: path.dirname(resolved) };
+  const baseDir = path.dirname(resolved);
+  const runtimeDir = path.basename(baseDir).toLowerCase() === 'runtime' ? baseDir : path.join(baseDir, 'runtime');
+  return { config, baseDir, runtimeDir };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -1185,10 +1451,10 @@ if (isMain) {
   const configArg = idx >= 0 && process.argv[idx + 1]
     ? process.argv[idx + 1]
     : (process.env.GLCACS_BRIDGE_CONFIG || 'bridge.config.json');
-  const { config, baseDir } = loadBridgeConfig(configArg);
+  const { config, baseDir, runtimeDir } = loadBridgeConfig(configArg);
   if (process.env.GLCACS_BRIDGE_TOKEN) config.token = process.env.GLCACS_BRIDGE_TOKEN;
   if (process.env.GLCACS_SERVER_URL) config.serverUrl = process.env.GLCACS_SERVER_URL;
-  const agent = new BridgeAgent(config, { baseDir });
+  const agent = new BridgeAgent(config, { baseDir, runtimeDir });
   agent.start();
   process.on('SIGINT', () => { agent.stop(); process.exit(0); });
   process.on('SIGTERM', () => { agent.stop(); process.exit(0); });
