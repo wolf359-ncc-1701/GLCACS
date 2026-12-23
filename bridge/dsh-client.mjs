@@ -34,6 +34,8 @@ export function extractAssistantText(value) {
     if (!Array.isArray(content)) return '';
     return content.map((part) => {
       if (typeof part === 'string') return part;
+      const type = String(part?.type || '').toLowerCase();
+      if (type.includes('reasoning') || type.includes('thinking')) return '';
       if (part && typeof part.text === 'string') return part.text;
       return '';
     }).join('');
@@ -61,7 +63,7 @@ export function extractAssistantText(value) {
   }
 
   visit(value);
-  return { text: pieces.join('\n\n'), maxSeq };
+  return { text: pieces.join('\n\n'), pieces: [...pieces], lastText: pieces.at(-1) || '', maxSeq };
 }
 
 export class DshClient {
@@ -214,7 +216,7 @@ export class DshClient {
     const meta = { externalSessionId: activeSession };
     if (signal?.aborted) {
       await this.cancelSession(activeSession);
-      return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled before prompt admission' };
+      return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled before prompt admission', finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'cancelled', stopReason: 'cancelled' } };
     }
 
     const initialState = await this.rpc('session/state', { request: { sessionId: activeSession } }, signal);
@@ -230,10 +232,11 @@ export class DshClient {
 
     const deadline = Date.now() + timeoutSec * 1000;
     const seenTexts = [];
+    let lastAssistantText = '';
     while (Date.now() < deadline) {
       if (signal?.aborted) {
         await this.cancelSession(activeSession);
-        return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled by user' };
+        return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled by user', finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'cancelled', stopReason: 'cancelled' } };
       }
       const remaining = Math.max(500, Math.min(25_000, deadline - Date.now()));
       let waited;
@@ -244,7 +247,7 @@ export class DshClient {
       } catch (error) {
         if (signal?.aborted) {
           await this.cancelSession(activeSession);
-          return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled by user' };
+          return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled by user', finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'cancelled', stopReason: 'cancelled' } };
         }
         if (error.code === 'session/wait-timeout') continue;
         throw error;
@@ -255,19 +258,27 @@ export class DshClient {
         return left - right;
       });
       const extracted = extractAssistantText(records);
-      if (extracted.text && !seenTexts.includes(extracted.text)) {
-        seenTexts.push(extracted.text);
-        onOutput(extracted.text + '\n');
+      for (const piece of extracted.pieces) {
+        if (!piece || seenTexts.includes(piece)) continue;
+        seenTexts.push(piece);
+        lastAssistantText = piece;
+        onOutput(piece + '\n');
       }
       afterSeq = Math.max(afterSeq, Number(waited?.state?.cursor || 0), extracted.maxSeq);
 
       if (waited.reason === 'idle') {
+        const answer = lastAssistantText.trim();
         return {
           status: 'succeeded',
           exitCode: 0,
           sessionId: activeSession,
           summary: seenTexts.join('\n\n') || '(DSH turn completed without assistant text)',
-          meta: { ...meta, stopReason: 'idle' }
+          meta: { ...meta, stopReason: 'idle' },
+          finalAnswer: answer,
+          finalAnswerSource: answer ? 'dsh.assistant_message' : 'none',
+          finalAnswerMeta: answer
+            ? { adapter: 'dsh', sessionId: activeSession, stopReason: 'idle', sourceEvent: 'assistant/message' }
+            : { reason: 'no_assistant_message', stopReason: 'idle' }
         };
       }
       if (waited.reason === 'input-required') {
@@ -279,12 +290,15 @@ export class DshClient {
           exitCode: 0,
           sessionId: activeSession,
           summary: [...seenTexts, note].join('\n\n'),
-          meta: { ...meta, stopReason: 'input-required' }
+          meta: { ...meta, stopReason: 'input-required' },
+          finalAnswer: '',
+          finalAnswerSource: 'none',
+          finalAnswerMeta: { reason: 'input_required', stopReason: 'input-required' }
         };
       }
     }
     await this.cancelSession(activeSession);
-    return { status: 'timeout', sessionId: activeSession, meta: { ...meta, stopReason: 'timeout' }, error: `DSH task exceeded ${timeoutSec}s` };
+    return { status: 'timeout', sessionId: activeSession, meta: { ...meta, stopReason: 'timeout' }, error: `DSH task exceeded ${timeoutSec}s`, finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'timeout', stopReason: 'timeout' } };
   }
 }
 

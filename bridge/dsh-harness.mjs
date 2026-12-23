@@ -247,6 +247,7 @@ export class DshHarness {
           }
         });
         const result = { accepted: Boolean(receipt?.accepted !== false), sessionId, mode, requestedMode: payload.mode || mode, selectedModel: selected, created: Boolean(created) };
+        let lastAssistantText = '';
         const waitSec = Number(payload.waitSec || 0);
         if (waitSec > 0) {
           const deadline = Date.now() + Math.min(120, waitSec) * 1000;
@@ -264,12 +265,19 @@ export class DshHarness {
               state = w.state;
               const ex = extractAssistantText([...(w.output?.records || [])].sort((a, b) => Number(a.event?.seq || 0) - Number(b.event?.seq || 0)));
               if (ex.text) pieces.push(ex.text);
+              if (ex.lastText) lastAssistantText = ex.lastText;
               if (w.reason === 'idle' || w.reason === 'input-required') { result.stopReason = w.reason; break; }
             } catch {}
           }
           result.state = state;
           result.text = pieces.join('\n\n');
         }
+        const answer = !result.cancelled && result.stopReason === 'idle' ? lastAssistantText.trim() : '';
+        result.finalAnswer = answer;
+        result.finalAnswerSource = answer ? 'dsh.assistant_message' : 'none';
+        result.finalAnswerMeta = answer
+          ? { adapter: 'dsh', sessionId, stopReason: 'idle', sourceEvent: 'assistant/message' }
+          : { reason: result.cancelled ? 'cancelled' : result.stopReason === 'input-required' ? 'input_required' : result.stopReason ? 'incomplete' : 'not_waited' };
         return result;
       }
       case 'sessions.cancel':

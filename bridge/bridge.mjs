@@ -433,6 +433,9 @@ export class BridgeAgent {
           status: record.termination ? 'cancelled' : 'succeeded',
           exitCode: 0,
           summary: result.text || result.sessionId,
+          finalAnswer: !record.termination && (result.finalAnswer || '').trim(),
+          finalAnswerSource: !record.termination && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
+          finalAnswerMeta: !record.termination && result.finalAnswer ? (result.finalAnswerMeta || null) : { reason: record.termination ? 'cancelled' : (result.finalAnswerMeta?.reason || 'extraction_unavailable') },
           meta: { externalSessionId: result.sessionId, mode: result.mode }
         });
         return;
@@ -452,6 +455,11 @@ export class BridgeAgent {
         exitCode: result.exitCode ?? (result.status === 'succeeded' ? 0 : null),
         summary: result.summary || '',
         error: record.termination ? 'Cancelled by user' : (result.error || null),
+        finalAnswer: !record.termination && result.status === 'succeeded' ? (result.finalAnswer || '').trim() : '',
+        finalAnswerSource: !record.termination && result.status === 'succeeded' && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
+        finalAnswerMeta: !record.termination && result.status === 'succeeded' && result.finalAnswer
+          ? (result.finalAnswerMeta || null)
+          : { ...(result.finalAnswerMeta || {}), reason: record.termination ? 'cancelled' : result.finalAnswerMeta?.reason || `task_${result.status}` },
         meta: result.meta || (result.sessionId ? { externalSessionId: result.sessionId } : null)
       });
       return;
@@ -625,6 +633,9 @@ export class BridgeAgent {
       if (!executable) throw new Error(`Codex executable not found: ${profile.command}`);
       const state = { threadId: resumeId, events: [], lastAgentText: '', modelUsed: modelUsed || sessionInfo?.model || '' };
       const result = await this.spawnCodexProcess(record, executable, finalArgs, cwd, prompt, state, profile);
+      const assistantEvents = state.events.filter((e) => e.kind === 'assistant' && typeof e.text === 'string' && e.text.trim());
+      const lastAssistant = result.status === 'succeeded' ? assistantEvents.at(-1) : null;
+      const finalAnswer = lastAssistant ? lastAssistant.text.trim() : '';
       this.send({
         type: 'task.result',
         id: task.id,
@@ -633,6 +644,11 @@ export class BridgeAgent {
         error: result.error || null,
         summary: state.lastAgentText ? state.lastAgentText.slice(0, 8000) : '',
         events: state.events.slice(0, 1000),
+        finalAnswer,
+        finalAnswerSource: finalAnswer ? 'codex-cli.assistant_message' : 'none',
+        finalAnswerMeta: finalAnswer
+          ? { adapter: 'codex-cli', itemId: lastAssistant.itemId || null, candidateCount: assistantEvents.length, sourceEvent: 'assistant_message' }
+          : { reason: result.status === 'succeeded' ? 'no_assistant_message' : `task_${result.status}` },
         meta: {
           externalSessionId: state.threadId || resumeId || undefined,
           model: state.modelUsed || undefined,
@@ -689,7 +705,7 @@ export class BridgeAgent {
     let targetTurn = null;
     let status = 'succeeded';
     let error = null;
-    const sendDone = (st, errText, summary = '', events = []) => {
+    const sendDone = (st, errText, summary = '', events = [], finalAnswer = '', finalAnswerSource = 'none', finalAnswerMeta = null) => {
       this.send({
         type: 'task.result',
         id: task.id,
@@ -698,6 +714,9 @@ export class BridgeAgent {
         error: errText || null,
         summary,
         events,
+        finalAnswer,
+        finalAnswerSource: finalAnswer ? finalAnswerSource : 'none',
+        finalAnswerMeta: finalAnswer ? finalAnswerMeta : { ...(finalAnswerMeta || {}), reason: st === 'succeeded' ? 'extraction_unavailable' : `task_${st}` },
         meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe', turnId: targetTurn?.id || undefined }
       });
     };
@@ -786,7 +805,27 @@ export class BridgeAgent {
     if (displayFormatted.text) this.send({ type: 'task.output', id: task.id, data: displayFormatted.text + '\n' });
     const assistantTexts = (displayTurn.items || []).filter((i) => i.type === 'agentMessage' && i.text).map((i) => i.text);
     if (targetTurn.status !== 'completed') { status = targetTurn.status === 'cancelled' ? 'cancelled' : 'failed'; error = targetTurn.error?.message || `Codex App 回合结束状态：${targetTurn.status}`; }
-    sendDone(status, error, assistantTexts.slice(-1)[0] || displayFormatted.text.slice(0, 4000), displayFormatted.events);
+    let finalInfo = { text: '', source: 'none', meta: { adapter: 'codex-app', turnId: targetTurn.id || null, reason: 'no_final_answer' } };
+    if (status === 'succeeded') {
+      const turnItems = displayTurn.items || [];
+      const phased = turnItems.filter((i) => i.type === 'agentMessage' && i.phase === 'final_answer' && typeof i.text === 'string' && i.text.trim());
+      const lastItem = turnItems.at(-1);
+      if (phased.length) {
+        const msg = phased.at(-1);
+        finalInfo = {
+          text: msg.text.trim(),
+          source: 'codex-app.assistant_message.final_answer',
+          meta: { adapter: 'codex-app', turnId: targetTurn.id || null, itemId: msg.id || null, phase: msg.phase, sourceEvent: 'agentMessage' }
+        };
+      } else if (lastItem?.type === 'agentMessage' && typeof lastItem.text === 'string' && lastItem.text.trim()) {
+        finalInfo = {
+          text: lastItem.text.trim(),
+          source: 'codex-app.assistant_message.last_message',
+          meta: { adapter: 'codex-app', turnId: targetTurn.id || null, itemId: lastItem.id || null, phase: lastItem.phase || null, fallback: true, sourceEvent: 'agentMessage' }
+        };
+      }
+    }
+    sendDone(status, error, assistantTexts.slice(-1)[0] || displayFormatted.text.slice(0, 4000), displayFormatted.events, finalInfo.text, finalInfo.source, finalInfo.meta);
   }
 
   emitCodexEvent(taskId, state, kind, text, extra = {}) {

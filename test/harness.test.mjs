@@ -78,6 +78,11 @@ test('DshHarness supports native steer, non-blocking prompt, file upload receipt
       if (method === 'session/search') return { items: [{ sessionId: 's1', snippet: '命中片段' }] };
       if (method === 'fileUploads/upload') return { receiptId: 'rcpt-1' };
       if (method === 'session/prompt') return { accepted: true };
+      if (method === 'session/wait') return {
+        reason: 'idle',
+        state: { cursor: 5, running: false, queue: [], pendingInput: [] },
+        output: { records: [{ type: 'event', event: { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'hidden reasoning' }, { type: 'text', text: 'DSH_WAIT_FINAL' }] } } } }] }
+      };
       if (method === 'models/catalog') return { default: { provider: 'deepseek', model: 'ds-chat' }, groups: [{ id: 'deepseek', name: 'DS', models: [{ id: 'ds-chat', name: 'Chat' }, { id: 'ds-pro', name: 'Pro' }] }] };
       if (method === 'session/selectModel') return { selected: { provider: args.request.provider, model: args.request.model } };
       if (method === 'userQuestions/answer') return true;
@@ -101,6 +106,13 @@ test('DshHarness supports native steer, non-blocking prompt, file upload receipt
   assert.ok(promptCall.args.request.content.some((p) => p.type === 'file' && p.receiptId === 'rcpt-1'));
   assert.ok(promptCall.args.request.content.some((p) => p.type === 'image' && p.data));
   assert.ok(!calls.some((c) => c.method === 'session/wait'), 'non-blocking send should not call wait');
+  assert.equal(sent.finalAnswer, '');
+  assert.equal(sent.finalAnswerSource, 'none');
+  assert.equal(sent.finalAnswerMeta.reason, 'not_waited');
+  const waitedSend = await harness.handle('messages.send', { sessionId: 's1', text: '等待结果', mode: 'queue', waitSec: 1 });
+  assert.equal(waitedSend.finalAnswer, 'DSH_WAIT_FINAL');
+  assert.equal(waitedSend.finalAnswerSource, 'dsh.assistant_message');
+  assert.equal(waitedSend.finalAnswerMeta.adapter, 'dsh');
   assert.ok(calls.some((c) => c.method === 'session/selectModel' && c.args.request.model === 'ds-pro'));
   await harness.handle('queue.update', { sessionId: 's1', itemId: 'item-1', action: { kind: 'edit', content: '新文本' } });
   assert.equal(calls.find((c) => c.method === 'session/updateQueue').args.request.action.content[0].text, '新文本');
@@ -157,9 +169,17 @@ test('Full bridge integration: history, file transfer, model resolution, resume,
   assert.match(firstDone.output, /ATTACHMENT=MAGIC_FILE_7788/);
   assert.equal(firstDone.sessionId, 'thread-mock-new');
   assert.ok(firstDone.events.length >= 1);
+  assert.match(firstDone.finalAnswer, /MOCK_REPLY/);
+  assert.match(firstDone.finalAnswer, /ATTACHMENT=MAGIC_FILE_7788/);
+  assert.equal(firstDone.finalAnswerSource, 'codex-cli.assistant_message');
+  assert.equal(firstDone.finalAnswerMeta.adapter, 'codex-cli');
+  assert.ok(firstDone.finalAnswerMeta.candidateCount >= 1);
+  assert.ok(firstDone.events.some((e) => e.kind === 'assistant'));
   const second = await sendMessage({ sessionId: firstDone.sessionId, text: '第二轮 resume' });
   const secondDone = (await (await fetch(`${base}/api/tasks/${second.taskId}/wait?timeoutSec=30`, { headers: h })).json()).task;
   assert.equal(secondDone.status, 'succeeded', secondDone.error);
+  assert.equal(secondDone.finalAnswerSource, 'codex-cli.assistant_message');
+  assert.match(secondDone.finalAnswer, /MOCK_REPLY/);
   const readLog = () => fs.existsSync(fx.logFile) ? fs.readFileSync(fx.logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   assert.ok(readLog().filter((x) => x.event === 'start').some((x) => x.args.includes('resume')));
   const slow = await sendMessage({ sessionId: 'thread-mock-new', text: 'SLOW_A' });
@@ -254,7 +274,7 @@ test('App-pipe turn tracking handles steer merged into the same running turn ID'
         if (polls === 1) return { turns: [{ id: 'turn-1', status: 'inProgress', items: [{ type: 'agentMessage', id: 'old-msg', text: 'old partial' }] }] };
         return { turns: [{ id: 'turn-1', status: polls >= 3 ? 'completed' : 'inProgress', items: [
           { type: 'agentMessage', id: 'old-msg', text: 'old partial' },
-          { type: 'agentMessage', id: 'new-msg', text: 'MERGED_STEER_OK' }
+          { type: 'agentMessage', id: 'new-msg', phase: 'final_answer', text: 'MERGED_STEER_OK' }
         ] }] };
       }
       if (tool === 'send_message_to_thread') return { accepted: true };
@@ -266,5 +286,10 @@ test('App-pipe turn tracking handles steer merged into the same running turn ID'
   const result = sent.find((m) => m.type === 'task.result');
   assert.equal(result.status, 'succeeded');
   assert.equal(result.summary, 'MERGED_STEER_OK');
+  assert.equal(result.finalAnswer, 'MERGED_STEER_OK');
+  assert.equal(result.finalAnswerSource, 'codex-app.assistant_message.final_answer');
+  assert.equal(result.finalAnswerMeta.adapter, 'codex-app');
+  assert.equal(result.finalAnswerMeta.turnId, 'turn-1');
+  assert.ok(result.events.some((e) => e.kind === 'assistant' && e.text === 'MERGED_STEER_OK'));
   assert.ok(!result.summary.includes('old partial'));
 });

@@ -26,7 +26,9 @@ const state = {
   rightView: 'task',
   historyPollTimer: null,
   watchTaskId: null,
-  historyPollRounds: 0
+  historyPollRounds: 0,
+  renderedTaskId: null,
+  finalAnswerCopiedTimer: null
 };
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -60,6 +62,24 @@ async function api(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error?.message || `HTTP ${response.status}`);
   return data;
+}
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  area.remove();
+  return ok;
 }
 function showAuth(message = '') {
   $('auth-modal').hidden = false;
@@ -181,17 +201,85 @@ function renderDetail() {
   const task = state.selectedTask;
   $('cancel-button').hidden = !task || !['queued', 'running'].includes(task.status);
   $('copy-id-button').disabled = !task;
+  const finalPanel = $('final-answer-panel');
+  const finalPre = $('final-answer');
+  const finalEmpty = $('final-answer-empty');
+  const finalSource = $('final-answer-source');
+  const copyFinal = $('copy-final-answer-button');
+  const copyFinalLabel = $('copy-final-answer-label');
+  const processDetails = $('process-log-disclosure');
+  const processTitle = $('process-log-title');
+  const processMeta = $('process-log-meta');
   if (!task) {
     setBadge($('detail-status'), '空闲', 'neutral');
     $('detail-title').textContent = '未选择任务';
     $('detail-meta').replaceChildren();
     $('detail-input-wrap').hidden = true;
+    finalPanel.hidden = true;
+    finalPre.textContent = '';
+    finalEmpty.hidden = true;
+    finalSource.textContent = '';
+    copyFinal.disabled = true;
+    processDetails.open = false;
+    processTitle.textContent = '过程日志与工具调用';
+    processMeta.textContent = '';
+    state.renderedTaskId = null;
+    if (state.finalAnswerCopiedTimer) clearTimeout(state.finalAnswerCopiedTimer);
+    copyFinalLabel.textContent = '复制最终回复';
     $('task-output').textContent = '选择左侧任务或提交新任务查看结果。';
     $('detail-error').hidden = true;
     return;
   }
+  const taskChanged = state.renderedTaskId !== task.id;
+  if (taskChanged) {
+    state.renderedTaskId = task.id;
+    processDetails.open = task.kind === 'command';
+    if (state.finalAnswerCopiedTimer) clearTimeout(state.finalAnswerCopiedTimer);
+    state.finalAnswerCopiedTimer = null;
+    copyFinalLabel.textContent = '复制最终回复';
+  }
   setBadge($('detail-status'), STATUS_TEXT[task.status] || task.status, task.status);
   $('detail-title').textContent = `${task.deviceId || task.target} · ${task.id}`;
+  const isCommand = task.kind === 'command';
+  if (isCommand) {
+    finalPanel.hidden = true;
+    finalPre.textContent = '';
+    finalEmpty.hidden = true;
+    finalSource.textContent = '';
+    copyFinal.disabled = true;
+    processTitle.textContent = '命令输出（非智能体最终答复）';
+  } else {
+    finalPanel.hidden = false;
+    processTitle.textContent = '过程日志与工具调用';
+    const answer = typeof task.finalAnswer === 'string' ? task.finalAnswer.trim() : '';
+    const waiting = task.status === 'queued' || task.status === 'running';
+    if (waiting) {
+      finalPre.hidden = false;
+      finalPre.textContent = '任务执行中，完成后会在这里显示最终答复…';
+      finalEmpty.hidden = true;
+      finalSource.textContent = '';
+      copyFinal.disabled = true;
+    } else if (answer) {
+      finalPre.hidden = false;
+      finalPre.textContent = answer;
+      finalEmpty.hidden = true;
+      finalSource.textContent = task.finalAnswerSource && task.finalAnswerSource !== 'none' ? `来源：${task.finalAnswerSource}` : '';
+      copyFinal.disabled = false;
+    } else {
+      finalPre.hidden = true;
+      finalPre.textContent = '';
+      finalEmpty.hidden = false;
+      finalEmpty.textContent = task.status === 'succeeded'
+        ? '未能可靠提取最终答复，请展开下方过程日志查看原文。'
+        : `任务状态为“${STATUS_TEXT[task.status] || task.status}”，没有最终答复。`;
+      finalSource.textContent = '';
+      copyFinal.disabled = true;
+    }
+  }
+  const eventCount = Array.isArray(task.events) ? task.events.length : 0;
+  processMeta.textContent = eventCount
+    ? `${eventCount} 个结构化事件${task.output ? ` · ${task.output.length} 字符原文` : ''}`
+    : (task.output ? `${task.output.length} 字符原文` : '');
   const meta = $('detail-meta');
   meta.replaceChildren();
   const sessionId = task.resultMeta?.externalSessionId || task.sessionId || '';
@@ -211,7 +299,7 @@ function renderDetail() {
   $('detail-input-label').textContent = task.kind === 'command' ? '终端命令' : '智能体指令';
   $('detail-input').textContent = task.kind === 'command' ? task.command : task.prompt;
   const pre = $('task-output');
-  const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 80;
+  const stick = processDetails.open && pre.scrollHeight - pre.scrollTop - pre.clientHeight < 80;
   pre.textContent = task.output || (task.status === 'queued' ? '任务正在排队…' : '等待输出…');
   if (stick) pre.scrollTop = pre.scrollHeight;
   $('detail-error').hidden = !task.error;
@@ -627,7 +715,19 @@ $('cancel-button').addEventListener('click', async () => {
   }
 });
 $('copy-id-button').addEventListener('click', async () => {
-  if (state.selectedId) await navigator.clipboard?.writeText(state.selectedId);
+  if (state.selectedId) await copyText(state.selectedId);
+});
+$('copy-final-answer-button').addEventListener('click', async () => {
+  const answer = state.selectedTask?.finalAnswer?.trim();
+  if (!answer) return;
+  const label = $('copy-final-answer-label');
+  const ok = await copyText(answer);
+  label.textContent = ok ? '已复制' : '复制失败';
+  if (state.finalAnswerCopiedTimer) clearTimeout(state.finalAnswerCopiedTimer);
+  state.finalAnswerCopiedTimer = setTimeout(() => {
+    label.textContent = '复制最终回复';
+    state.finalAnswerCopiedTimer = null;
+  }, 1600);
 });
 mountIcons();
 renderDevices();

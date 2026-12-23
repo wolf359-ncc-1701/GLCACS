@@ -35,6 +35,14 @@ try {
   await page.waitForFunction(() => document.getElementById('form-message').textContent.includes('任务 ID：'));
   await page.waitForFunction(() => document.getElementById('detail-status').textContent === '已完成', { timeout: 30_000 });
   await page.waitForFunction(() => document.getElementById('task-output').textContent.includes('UI_MAC_OK'), { timeout: 10_000 });
+  const commandUi = await page.evaluate(() => ({
+    finalHidden: document.getElementById('final-answer-panel').hidden,
+    logOpen: document.getElementById('process-log-disclosure').open,
+    logTitle: document.getElementById('process-log-title').textContent
+  }));
+  if (!commandUi.finalHidden || !commandUi.logOpen || !commandUi.logTitle.includes('命令输出')) {
+    throw new Error(`Command task UI contract failed: ${JSON.stringify(commandUi)}`);
+  }
   const overflowDesktop = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   await page.screenshot({ path: path.join(outDir, 'desktop-task-complete.png'), fullPage: true });
   if (overflowDesktop > 1) throw new Error(`Desktop horizontal overflow: ${overflowDesktop}px`);
@@ -59,6 +67,58 @@ try {
   const overflowHistory = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   if (overflowHistory > 1) throw new Error(`Session history view horizontal overflow: ${overflowHistory}px`);
 
+  const contractPage = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  await contractPage.addInitScript(() => {
+    window.__copiedText = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { window.__copiedText = text; } }
+    });
+  });
+  contractPage.on('pageerror', (e) => errors.push(`contract pageerror: ${e.message}`));
+  const now = new Date().toISOString();
+  const mockTask = {
+    id: 'contract-demo', target: 'desktop-pl0iie1', deviceId: 'desktop-pl0iie1', deviceLabel: 'Windows',
+    kind: 'agent', agent: 'codex', prompt: 'contract demo prompt', command: '', cwd: 'E:\\agent\\GPT\\GLCACS',
+    sessionId: 'sess-demo', sessionTitle: '', model: 'ccs-opencode/deepseek-v4.1-flash', modelProvider: '', reasoningEffort: '',
+    mode: 'queue', files: [], events: [{ kind: 'tool', name: 'shell' }, { kind: 'assistant', text: 'CONTRACT_FINAL_ANSWER_OK' }],
+    timeoutSec: 900, status: 'succeeded', createdAt: now, createdAtMs: Date.now(), startedAt: now, finishedAt: now,
+    exitCode: 0, output: '[functionCall] shell\n[functionCallOutput] ok\nCONTRACT_FINAL_ANSWER_OK', truncatedOutput: false,
+    error: null, resultSummary: 'CONTRACT_FINAL_ANSWER_OK', resultMeta: { externalSessionId: 'sess-demo' },
+    finalAnswer: 'CONTRACT_FINAL_ANSWER_OK', finalAnswerSource: 'codex-cli.assistant_message',
+    finalAnswerMeta: { adapter: 'codex-cli', itemId: 'msg-demo' }
+  };
+  const mockSummary = { ...mockTask, outputChars: mockTask.output.length, eventsCount: mockTask.events.length };
+  delete mockSummary.output;
+  delete mockSummary.events;
+  await contractPage.route('**/api/tasks**', async (route) => {
+    const pathName = new URL(route.request().url()).pathname;
+    if (pathName === '/api/tasks') return route.fulfill({ json: { tasks: [mockSummary] } });
+    if (pathName === '/api/tasks/contract-demo') return route.fulfill({ json: { task: mockTask } });
+    return route.continue();
+  });
+  await contractPage.goto(`${base}/#key=${encodeURIComponent(secrets.consoleToken)}`, { waitUntil: 'networkidle' });
+  await contractPage.waitForSelector('.task-row[data-task-id="contract-demo"]');
+  await contractPage.click('.task-row[data-task-id="contract-demo"]');
+  await contractPage.waitForFunction(() => document.getElementById('final-answer').textContent === 'CONTRACT_FINAL_ANSWER_OK');
+  const finalUi = await contractPage.evaluate(() => ({
+    panelHidden: document.getElementById('final-answer-panel').hidden,
+    source: document.getElementById('final-answer-source').textContent,
+    copyDisabled: document.getElementById('copy-final-answer-button').disabled,
+    logOpen: document.getElementById('process-log-disclosure').open,
+    rawOutput: document.getElementById('task-output').textContent
+  }));
+  if (finalUi.panelHidden || finalUi.copyDisabled || finalUi.logOpen || !finalUi.source.includes('codex-cli.assistant_message') || !finalUi.rawOutput.includes('functionCallOutput')) {
+    throw new Error(`Agent final answer UI contract failed: ${JSON.stringify(finalUi)}`);
+  }
+  await contractPage.click('#copy-final-answer-button');
+  await contractPage.waitForFunction(() => window.__copiedText === 'CONTRACT_FINAL_ANSWER_OK');
+  await contractPage.waitForFunction(() => document.getElementById('copy-final-answer-label').textContent === '已复制');
+  await contractPage.screenshot({ path: path.join(outDir, 'desktop-final-answer.png'), fullPage: true });
+  const overflowFinal = await contractPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  if (overflowFinal > 1) throw new Error(`Final answer view horizontal overflow: ${overflowFinal}px`);
+  await contractPage.close();
+
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true });
   mobile.on('pageerror', (e) => errors.push(`mobile pageerror: ${e.message}`));
   await mobile.goto(`${base}/#key=${encodeURIComponent(secrets.consoleToken)}`, { waitUntil: 'networkidle' });
@@ -67,7 +127,7 @@ try {
   await mobile.screenshot({ path: path.join(outDir, 'mobile-dashboard.png'), fullPage: true });
   if (overflowMobile > 1) throw new Error(`Mobile horizontal overflow: ${overflowMobile}px`);
   if (errors.length) throw new Error(`Browser errors: ${errors.join('; ')}`);
-  console.log(`UI_VERIFIED screenshots=${outDir} mobileOverflow=${overflowMobile} desktopOverflow=${overflowDesktop} sessionSelector=OK deepseekModels=${deepseekOptions}`);
+  console.log(`UI_VERIFIED screenshots=${outDir} mobileOverflow=${overflowMobile} desktopOverflow=${overflowDesktop} sessionSelector=OK deepseekModels=${deepseekOptions} finalAnswerPanel=OK processLogFolded=OK copyFinal=OK`);
 } finally {
   await browser.close();
 }

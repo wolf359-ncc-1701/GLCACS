@@ -167,15 +167,32 @@
               </button>
             </div>
           </div>
+          <section id="final-answer-panel" class="final-answer-panel" aria-labelledby="final-answer-heading" hidden>
+            <div class="final-answer-head">
+              <div class="final-answer-title-group">
+                <h4 id="final-answer-heading">最终答复</h4>
+                <span id="final-answer-source" class="muted final-answer-source"></span>
+              </div>
+              <button id="copy-final-answer-button" type="button" class="small-button final-answer-copy" disabled>
+                <i data-lucide="copy"></i>
+                <span id="copy-final-answer-label">复制最终回复</span>
+              </button>
+            </div>
+            <pre id="final-answer" class="final-answer-text" aria-live="polite"></pre>
+            <p id="final-answer-empty" class="final-answer-empty" hidden></p>
+          </section>
           <dl id="detail-meta" class="detail-meta"></dl>
           <div id="detail-input-wrap" class="detail-block" hidden>
             <h4 id="detail-input-label">任务内容</h4>
             <pre id="detail-input" class="input-preview"></pre>
           </div>
-          <div class="detail-block output-block">
-            <h4>执行输出</h4>
+          <details id="process-log-disclosure" class="detail-block output-block log-disclosure">
+            <summary>
+              <span id="process-log-title">过程日志与工具调用</span>
+              <span id="process-log-meta" class="muted"></span>
+            </summary>
             <pre id="task-output" tabindex="0">选择左侧任务或提交新任务查看结果。</pre>
-          </div>
+          </details>
           <div id="detail-error" class="error-banner" role="alert" hidden></div>
         </article>
       </div>

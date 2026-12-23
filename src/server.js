@@ -73,11 +73,12 @@ function clampInt(value, min, max, fallback) {
 }
 
 function publicSummary(task) {
-  const { output, ...summary } = task;
+  const { output, events, ...summary } = task;
   return {
     ...summary,
     prompt: task.prompt ? task.prompt.slice(0, 240) : undefined,
     command: task.command ? task.command.slice(0, 240) : undefined,
+    eventsCount: Array.isArray(events) ? events.length : 0,
     outputChars: output.length
   };
 }
@@ -95,6 +96,11 @@ class TaskStore {
     try {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       for (const task of saved) {
+        if (!Array.isArray(task.events)) task.events = [];
+        if (typeof task.finalAnswer !== 'string') task.finalAnswer = '';
+        if (typeof task.finalAnswerSource !== 'string') task.finalAnswerSource = 'none';
+        if (task.finalAnswerMeta === undefined) task.finalAnswerMeta = { reason: 'legacy_task' };
+        if (typeof task.error !== 'string' && task.error !== null) task.error = null;
         if (task.status === 'running' || task.status === 'queued') {
           task.status = 'failed';
           task.error = 'Control server restarted before task completion';
@@ -148,7 +154,10 @@ class TaskStore {
       truncatedOutput: false,
       error: null,
       resultSummary: null,
-      resultMeta: null
+      resultMeta: null,
+      finalAnswer: '',
+      finalAnswerSource: 'none',
+      finalAnswerMeta: { reason: 'not_completed' }
     };
     this.tasks.set(id, task);
     this.prune();
@@ -414,11 +423,36 @@ export function createControlServer(options = {}) {
       case 'task.result': {
         const status = TERMINAL_STATUSES.has(msg.status) ? msg.status : 'failed';
         if (Array.isArray(msg.events)) task.events = msg.events.slice(0, 2000);
+        const rawAnswer = typeof msg.finalAnswer === 'string' ? msg.finalAnswer.trim() : '';
+        const rawSource = typeof msg.finalAnswerSource === 'string' ? msg.finalAnswerSource.trim() : '';
+        const maxAnswerChars = 50_000;
+        const answerEligible = task.kind === 'agent' && status === 'succeeded' && rawAnswer.length > 0 && rawSource && rawSource !== 'none';
+        const finalAnswer = answerEligible ? rawAnswer.slice(0, maxAnswerChars) : '';
+        const finalAnswerSource = answerEligible ? rawSource : 'none';
+        let noAnswerReason = null;
+        if (!answerEligible) {
+          if (task.kind === 'command') noAnswerReason = 'command_output_only';
+          else if (status !== 'succeeded') noAnswerReason = `task_${status}`;
+          else if (rawAnswer && !rawSource) noAnswerReason = 'missing_source';
+          else noAnswerReason = 'extraction_unavailable';
+        }
+        const finalAnswerMeta = answerEligible
+          ? {
+              ...(msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {}),
+              ...(rawAnswer.length > maxAnswerChars ? { truncated: true, originalLength: rawAnswer.length } : {})
+            }
+          : {
+              ...(msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {}),
+              reason: noAnswerReason
+            };
         store.transition(task, status, {
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : (status === 'succeeded' ? 0 : null),
           error: msg.error || (status === 'succeeded' ? null : task.error),
           resultSummary: msg.summary ? String(msg.summary).slice(0, 20_000) : null,
-          resultMeta: { ...(task.resultMeta || {}), ...(msg.meta || {}) }
+          resultMeta: { ...(task.resultMeta || {}), ...(msg.meta || {}) },
+          finalAnswer,
+          finalAnswerSource,
+          finalAnswerMeta
         });
         break;
       }

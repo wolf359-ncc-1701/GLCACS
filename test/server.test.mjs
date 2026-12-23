@@ -58,7 +58,26 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
         ws.send(JSON.stringify({ type: 'task.accepted', id: msg.task.id }));
         ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'first ' }));
         ws.send(JSON.stringify({ type: 'task.output', id: msg.task.id, data: 'second' }));
-        ws.send(JSON.stringify({ type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0 }));
+        if (msg.task.prompt === 'fail agent') {
+          ws.send(JSON.stringify({
+            type: 'task.result', id: msg.task.id, status: 'failed', exitCode: 1, error: 'agent failed',
+            finalAnswer: 'SHOULD_NOT_BE_FINAL', finalAnswerSource: 'test.failed', events: []
+          }));
+        } else if (msg.task.prompt === 'missing source') {
+          ws.send(JSON.stringify({
+            type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0,
+            finalAnswer: 'ANSWER_WITHOUT_SOURCE', events: []
+          }));
+        } else if (msg.task.kind === 'agent') {
+          ws.send(JSON.stringify({
+            type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0,
+            finalAnswer: 'AGENT_FINAL_OK', finalAnswerSource: 'test.assistant_message',
+            finalAnswerMeta: { adapter: 'test', itemId: 'msg-1' },
+            events: [{ kind: 'assistant', text: 'AGENT_FINAL_OK' }, { kind: 'tool', name: 'shell' }]
+          }));
+        } else {
+          ws.send(JSON.stringify({ type: 'task.result', id: msg.task.id, status: 'succeeded', exitCode: 0 }));
+        }
       }, 20);
     }
   });
@@ -78,6 +97,38 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   const waited = await waitedRes.json();
   assert.equal(waited.task.status, 'succeeded');
   assert.equal(waited.task.output, 'first second');
+  assert.equal(waited.task.finalAnswer, '');
+  assert.equal(waited.task.finalAnswerSource, 'none');
+  assert.equal(waited.task.finalAnswerMeta.reason, 'command_output_only');
+  assert.equal(waited.task.error, null);
+  assert.deepEqual(waited.task.events, []);
+  const runAgent = async (prompt) => {
+    const res = await fetch(`${base}/api/tasks`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', prompt })
+    });
+    assert.equal(res.status, 201);
+    const { task } = await res.json();
+    const done = await fetch(`${base}/api/tasks/${task.id}/wait?timeoutSec=5`, { headers: authHeaders });
+    return (await done.json()).task;
+  };
+  const agentDone = await runAgent('do agent');
+  assert.equal(agentDone.finalAnswer, 'AGENT_FINAL_OK');
+  assert.equal(agentDone.finalAnswerSource, 'test.assistant_message');
+  assert.deepEqual(agentDone.finalAnswerMeta, { adapter: 'test', itemId: 'msg-1' });
+  assert.equal(agentDone.events.length, 2);
+  const failedAgent = await runAgent('fail agent');
+  assert.equal(failedAgent.status, 'failed');
+  assert.equal(failedAgent.finalAnswer, '');
+  assert.equal(failedAgent.finalAnswerSource, 'none');
+  assert.equal(failedAgent.finalAnswerMeta.reason, 'task_failed');
+  assert.equal(failedAgent.error, 'agent failed');
+  const noSource = await runAgent('missing source');
+  assert.equal(noSource.status, 'succeeded');
+  assert.equal(noSource.finalAnswer, '');
+  assert.equal(noSource.finalAnswerSource, 'none');
+  assert.equal(noSource.finalAnswerMeta.reason, 'missing_source');
   const offline = await fetch(`${base}/api/tasks`, {
     method: 'POST',
     headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -128,9 +179,15 @@ test('BridgeAgent runs shell commands, custom agent profile, and enforces cwd ro
   const cmd = await run({ target: 'mac', command: process.platform === 'win32' ? 'Write-Output CMD_OK' : 'printf CMD_OK' });
   assert.equal(cmd.status, 'succeeded', cmd.error);
   assert.match(cmd.output, /CMD_OK/);
+  assert.equal(cmd.finalAnswer, '');
+  assert.equal(cmd.finalAnswerSource, 'none');
+  assert.equal(cmd.finalAnswerMeta.reason, 'command_output_only');
   const agentTask = await run({ target: 'mac', kind: 'agent', prompt: 'hello agent' });
   assert.equal(agentTask.status, 'succeeded', agentTask.error);
   assert.match(agentTask.output, /AGENT_REPLY:hello agent/);
+  assert.equal(agentTask.finalAnswer, '');
+  assert.equal(agentTask.finalAnswerSource, 'none');
+  assert.equal(agentTask.finalAnswerMeta.reason, 'extraction_unavailable');
   const badCwd = await run({ target: 'mac', command: 'echo bad', cwd: os.tmpdir() === dir ? os.homedir() : os.tmpdir() });
   assert.equal(badCwd.status, 'failed');
   assert.match(badCwd.error || '', /outside allowed roots|Working directory/);
@@ -173,7 +230,7 @@ test('DSH client uses RPC envelope, authenticates with cookie, and extracts assi
         state: { cursor: 3, active: true, running: false, queue: [], pendingInput: [] },
         output: {
           records: [
-            { type: 'event', event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'second' }] } } } },
+            { type: 'event', event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'internal thoughts' }, { type: 'text', text: 'second' }] } } } },
             { type: 'event', event: { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'first' }] } } } }
           ],
           truncated: false
@@ -191,6 +248,10 @@ test('DSH client uses RPC envelope, authenticates with cookie, and extracts assi
     const result = await client.runPrompt({ prompt: 'say DSH_OK', onOutput: (s) => { streamed += s; } });
     assert.equal(result.status, 'succeeded');
     assert.match(result.summary, /first[\s\S]*second/);
+    assert.equal(result.finalAnswer, 'second');
+    assert.equal(result.finalAnswerSource, 'dsh.assistant_message');
+    assert.equal(result.finalAnswerMeta.adapter, 'dsh');
+    assert.doesNotMatch(result.summary, /internal thoughts/);
     assert.match(streamed, /first[\s\S]*second/);
     assert.deepEqual(seenMethods.slice(0, 3).map((m) => m.method), ['session/create', 'session/state', 'session/prompt']);
     assert.equal(seenMethods[2].args.request.content[0].text, 'say DSH_OK');
@@ -200,6 +261,8 @@ test('DSH client uses RPC envelope, authenticates with cookie, and extracts assi
   }
   const nested = extractAssistantText([{ event: { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'nested' }] } } } }]);
   assert.equal(nested.text, 'nested');
+  assert.deepEqual(nested.pieces, ['nested']);
+  assert.equal(nested.lastText, 'nested');
   assert.equal(nested.maxSeq, 7);
   assert.ok(defaultProfiles().codex.args.includes('--approve-for-me'));
   assert.ok(!defaultProfiles().codex.args.includes('--sandbox'));

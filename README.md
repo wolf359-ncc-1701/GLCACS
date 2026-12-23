@@ -176,6 +176,18 @@ POST /api/tasks/<id>/cancel
 
 `POST /api/dispatch` 是 `POST /api/tasks` 的别名。审计日志写入 `data/audit.jsonl`。
 
+### 任务结果契约
+
+任务详情和任务完成事件统一包含以下字段：
+
+- `finalAnswer`：智能体任务的最终答复；只有状态为 `succeeded` 且 bridge 提供明确来源时才填充，最多保留 50,000 字符。
+- `finalAnswerSource`：来源标识，例如 `codex-app.assistant_message.final_answer`、`codex-cli.assistant_message`、`dsh.assistant_message`；没有可靠答复时为 `none`。
+- `finalAnswerMeta`：来源元数据，例如 adapter、turnId、itemId、sessionId；无答复时包含 `reason`（如 `command_output_only`、`missing_source`、`task_failed`）。
+- `events`：结构化事件数组（工具调用、助手消息等）；列表接口只返回 `eventsCount`，详情接口返回完整数组。
+- `error`：失败原因或 `null`。命令任务只产生命令输出，不把 stdout 冒充 `finalAnswer`。
+
+网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
+
 ## 测试与端到端检查
 
 ```powershell
