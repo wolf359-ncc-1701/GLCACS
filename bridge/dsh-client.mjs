@@ -128,7 +128,13 @@ export class DshClient {
   }
 
   async exchangeToken(signal) {
-    let url = `${this.baseUrl}/?token=${encodeURIComponent(this.token)}`;
+    let rawToken = String(this.token || '').trim();
+    try {
+      const parsed = new URL(rawToken);
+      const fromUrl = parsed.searchParams.get('token');
+      if (fromUrl) rawToken = fromUrl;
+    } catch {}
+    let url = `${this.baseUrl}/?token=${encodeURIComponent(rawToken)}`;
     for (let i = 0; i < 5; i++) {
       const response = await fetch(url, {
         headers: { ...(this.jar.size ? { cookie: jarHeader(this.jar) } : {}) },
