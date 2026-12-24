@@ -9,6 +9,8 @@
   "usageLowPercent": 15,
   "circuitFailureThreshold": 2,
   "circuitCooldownMs": 30000,
+  "webhookAllowedHosts": [],
+  "webhookTimeoutMs": 5000,
   "expectedDevices": [
     {
       "id": "desktop-pl0iie1",

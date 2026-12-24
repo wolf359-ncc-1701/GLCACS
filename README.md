@@ -227,6 +227,13 @@ OpenCode Go 用量由 Mac bridge 在本机只读访问 ccSwitch 数据库并查�
 - 运行摘要与 `resultMeta` 返回 `routeTier`、`circuitState`、`routeFallback`、`routeAttempt`；发生降级时 `warnings` 包含 `route_fallback`。OpenCode Go 故障时再自动降级到 WorkBuddy，不会对同一故障线路重复重试。
 - `capabilityPacks` 根据任务内容选择 `ssh_openwrt`、`git_repo`、`http_api`、`browser_ui`，并在实际提示中附加确定性执行提示，常规 SSH/HTTP/Git 任务优先使用工具快路径，减少浏览器 UI 点击。
 
+### P1：按需工具、结果加固、Webhook 与模型层级
+
+- 能力包只在命中时注入对应提示和工具 schema；`capabilitySchemas` 与提示都只包含当前激活包，避免全量工具定义造成 prompt 膨胀。确定性包始终排在 `browser_ui` 前，只有显式界面操作或没有快路径匹配时才回退浏览器 UI。
+- 长输出使用 UTF-16 安全的头尾保留截断（中间标记 omission 字符数），`outputOriginalLength` 记录原始长度。最终答复提取优先使用显式答复，其次读取 `events` 中最后一个 assistant/final 事件，最后解析结构化 JSON / `[助手回复]` 输出；非成功状态提取结果保留 `finalAnswerMeta.partial: true`。
+- `POST /api/tasks` 与 `/api/harness/messages` 可选携带 `webhookUrl`。任务进入终态后异步 POST `run.completed` JSON，默认禁止回环/私网/链路本地目标；应通过 `webhookAllowedHosts` 显式允许特定主机（如测试用 `127.0.0.1`）。请求有超时、不跟随重定向、DNS 解析后固定地址连接，并在 `webhookDelivery` 中记录 delivered/failed，不影响任务结果。配置项：`webhookAllowedHosts`、`webhookTimeoutMs`。
+- 未显式指定模型时，`recommendModelForTask` 会对规划/分诊/健康检查选择 `ccs-opencode/glm-5.3-fast` + `low`，对复杂代码编辑/调试保留 `ccs-hfut/GLM-5.3` 或大仓库 `ccs-hfut/DeepSeek-V4.1-Flash` + `high`；推荐结果仍经过现有三级熔断器。
+
 网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
 
 ## 测试与端到端检查

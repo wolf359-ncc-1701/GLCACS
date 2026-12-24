@@ -5,12 +5,16 @@ import {
   CircuitBreaker,
   classifyTaskError,
   defaultReasoningEffortFor,
+  extractFinalAnswer,
   extractPartialText,
+  getCapabilitySchemas,
   isBareProviderModel,
   normalizeReasoningEffort,
+  recommendModelForTask,
   selectCapabilityPacks,
   selectTaskRoute,
-  timeoutDelayMs
+  timeoutDelayMs,
+  truncateOutputHeadTail
 } from '../src/task-policy.js';
 
 test('Task policy resolves forced GLM efforts and rejects bare provider models', () => {
@@ -88,8 +92,49 @@ test('Capability packs prefer deterministic SSH, Git and HTTP fast paths', () =>
   assert.deepEqual(selectCapabilityPacks('检查 git 仓库分支和 commit diff'), ['git_repo']);
   assert.deepEqual(selectCapabilityPacks('调用 https://api.example.com 接口获取 JSON'), ['http_api']);
   assert.deepEqual(selectCapabilityPacks('在浏览器页面点击登录按钮'), ['browser_ui']);
-  assert.deepEqual(selectCapabilityPacks('用浏览器打开 API 文档并点按钮'), ['http_api']);
+  assert.deepEqual(selectCapabilityPacks('用浏览器打开 API 文档并点按钮'), ['http_api', 'browser_ui']);
   const hint = buildCapabilityHint(['ssh_openwrt', 'http_api']);
   assert.match(hint, /SSH\/shell/);
   assert.match(hint, /HTTP\/API/);
+  assert.match(hint, /ssh_openwrt\.ssh_exec/);
+  assert.doesNotMatch(hint, /git_inspect|browser_ui/);
+  assert.deepEqual(getCapabilitySchemas(['git_repo']).map((item) => item.pack), ['git_repo', 'git_repo']);
+});
+
+test('Output head-tail truncation and finalAnswer extraction preserve useful context', () => {
+  const source = `HEAD_SENTINEL\n${'x'.repeat(5000)}\nTAIL_SENTINEL`;
+  const truncated = truncateOutputHeadTail(source, 256);
+  assert.equal(truncated.truncated, true);
+  assert.ok(truncated.text.length <= 256);
+  assert.match(truncated.text, /^HEAD_SENTINEL/);
+  assert.match(truncated.text, /TAIL_SENTINEL$/);
+  assert.match(truncated.text, /truncated \d+ chars/);
+
+  const extracted = extractFinalAnswer({
+    status: 'succeeded',
+    events: [
+      { kind: 'assistant', text: 'intermediate result' },
+      { kind: 'tool', text: 'tool output' },
+      { kind: 'assistant', final: true, text: 'FINAL_MULTI_STEP_SUMMARY' }
+    ]
+  });
+  assert.equal(extracted.text, 'FINAL_MULTI_STEP_SUMMARY');
+  assert.equal(extracted.source, 'task.events.assistant_message');
+  assert.equal(extracted.meta.fallback, true);
+
+  const partial = extractFinalAnswer({
+    status: 'timeout',
+    events: [{ kind: 'assistant', text: 'LAST_VALID_PARTIAL' }]
+  });
+  assert.equal(partial.text, 'LAST_VALID_PARTIAL');
+  assert.equal(partial.meta.partial, true);
+});
+
+test('Layered model recommendations choose fast triage and strong debug models', () => {
+  assert.equal(recommendModelForTask('先做任务分诊和优先级规划').tier, 'fast');
+  assert.equal(recommendModelForTask('先做任务分诊和优先级规划').model, 'ccs-opencode/glm-5.3-fast');
+  assert.equal(recommendModelForTask('调试并修复代码测试失败').tier, 'strong');
+  assert.equal(recommendModelForTask('调试并修复代码测试失败').reasoningEffort, 'high');
+  assert.equal(recommendModelForTask('排查大仓库跨模块代码 bug').model, 'ccs-hfut/DeepSeek-V4.1-Flash');
+  assert.equal(recommendModelForTask('任意任务', { requestedModel: 'ccs-opencode/glm-5.3' }).tier, 'explicit');
 });

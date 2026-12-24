@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
@@ -271,6 +272,104 @@ test('Server opens route circuit and automatically falls back hfut to OpenCode G
   const secondDone = await waitTask(second.id);
   assert.equal(secondDone.status, 'succeeded');
   assert.deepEqual(starts.filter((item) => item.id === second.id).map((item) => item.model), ['ccs-opencode/glm-5.3']);
+  ws.close();
+  await control.close();
+});
+test('Server applies layered models, lazy capability schemas and safe webhook callbacks', async (t) => {
+  const received = [];
+  const webhookReceiver = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      received.push({ url: req.url, payload });
+      res.writeHead(req.url.includes('fail') ? 500 : 204);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => webhookReceiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => webhookReceiver.close(resolve)));
+  const webhookBase = `http://127.0.0.1:${webhookReceiver.address().port}`;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-p1-server-'));
+  const blockedControl = createControlServer({ dataDir: path.join(dir, 'blocked'), config: testConfig(), secrets });
+  const blockedAddress = await blockedControl.listen(0, '127.0.0.1');
+  const blockedRes = await fetch(`http://127.0.0.1:${blockedAddress.port}/api/tasks`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'mac', kind: 'command', command: 'echo no', webhookUrl: `${webhookBase}/blocked` })
+  });
+  assert.equal(blockedRes.status, 400);
+  assert.equal((await blockedRes.json()).error.code, 'invalid_webhook');
+  await blockedControl.close();
+
+  const control = createControlServer({
+    dataDir: path.join(dir, 'allowed'),
+    config: { ...testConfig(), webhookAllowedHosts: ['127.0.0.1'], webhookTimeoutMs: 1000 },
+    secrets
+  });
+  const address = await control.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${address.port}`;
+  const headers = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const messages = [];
+  const starts = [];
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    messages.push(msg);
+    if (msg.type !== 'task.start') return;
+    starts.push(msg.task);
+    ws.send(JSON.stringify({
+      type: 'task.result', id: msg.task.id, attemptId: msg.task.attemptId, runToken: msg.task.runToken,
+      status: 'succeeded', exitCode: 0, finalAnswer: `DONE:${msg.task.model}`,
+      finalAnswerSource: 'test.assistant_message'
+    }));
+  });
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => messages.some((msg) => msg.type === 'hello.ack'));
+  const create = async (body) => (await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers, body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', ...body })
+  })).json()).task;
+  const waitDone = async (id) => (await (await fetch(`${base}/api/tasks/${id}/wait?timeoutSec=5`, { headers })).json()).task;
+  const waitDelivery = async (id, expected) => {
+    for (let index = 0; index < 100; index += 1) {
+      const task = (await (await fetch(`${base}/api/tasks/${id}`, { headers })).json()).task;
+      if (task.webhookDelivery?.status === expected) return task;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`webhook delivery did not reach ${expected}`);
+  };
+
+  const fast = await create({ prompt: '先做任务分诊和优先级规划', webhookUrl: `${webhookBase}/ok` });
+  assert.equal(fast.model, 'ccs-opencode/glm-5.3-fast');
+  assert.equal(fast.modelTier, 'fast');
+  assert.equal(fast.reasoningEffort, 'low');
+  const fastDone = await waitDone(fast.id);
+  await waitFor(() => received.some((item) => item.url === '/ok'), 2000);
+  assert.equal(received.find((item) => item.url === '/ok').payload.event, 'run.completed');
+  assert.equal(received.find((item) => item.url === '/ok').payload.id, fast.id);
+  const delivered = await waitDelivery(fast.id, 'delivered');
+  assert.equal(delivered.status, 'succeeded');
+  assert.equal(delivered.webhookDelivery.status, 'delivered');
+
+  const strong = await create({ prompt: '调试并修复代码测试失败，检查 git 仓库分支' });
+  assert.equal(strong.model, 'ccs-hfut/GLM-5.3');
+  assert.equal(strong.modelTier, 'strong');
+  assert.equal(strong.reasoningEffort, 'high');
+  assert.deepEqual(strong.capabilityPacks, ['git_repo']);
+  assert.ok(strong.capabilitySchemas.every((schema) => schema.pack === 'git_repo'));
+  await waitDone(strong.id);
+  const strongWire = starts.find((task) => task.id === strong.id);
+  assert.match(strongWire.prompt, /git_inspect/);
+  assert.doesNotMatch(strongWire.prompt, /browser_ui\.browser_ui/);
+
+  const failingHook = await create({ prompt: 'simple quick answer', webhookUrl: `${webhookBase}/fail` });
+  const failingDone = await waitDone(failingHook.id);
+  assert.equal(failingDone.status, 'succeeded');
+  const failedDelivery = await waitDelivery(failingHook.id, 'failed');
+  assert.equal(failedDelivery.webhookDelivery.errorCode, 'webhook_http_error');
   ws.close();
   await control.close();
 });

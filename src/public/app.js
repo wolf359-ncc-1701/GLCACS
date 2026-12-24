@@ -406,7 +406,9 @@ function renderDetail() {
   const performanceText = formatPerformance(task.resultMeta?.performance);
   if (performanceText) pairs.push(['分段耗时', performanceText]);
   if (task.routeTier) pairs.push(['模型线路', `${task.routeTier} · circuit ${task.circuitState || 'closed'}${task.routeFallback ? ` · fallback ${task.routeFallback.from}→${task.routeFallback.to}` : ''}`]);
+  if (task.modelTier && task.modelTier !== 'default') pairs.push(['模型层级', task.modelTier]);
   if (Array.isArray(task.capabilityPacks) && task.capabilityPacks.length) pairs.push(['快路径能力包', task.capabilityPacks.join(' · ')]);
+  if (task.webhookDelivery) pairs.push(['完成回调', task.webhookDelivery.status]);
   if (Array.isArray(task.warnings) && task.warnings.length) {
     pairs.push(['预检提醒', task.warnings.map((warning) => `${warning.code}: ${warning.message} ${warning.suggestion || ''}`.trim()).join('；')]);
   }

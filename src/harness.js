@@ -252,6 +252,7 @@ export class HarnessService {
         files,
         cwd: input.cwd || '',
         timeoutSec: input.timeoutSec || 900,
+        webhookUrl: input.webhookUrl || '',
         idempotencyKey: input.idempotencyKey || ''
       });
       return { status: 201, body: { ok: true, accepted: true, taskId: task.id, sessionId, mode, task: opts.publicTask(task), detail: `/api/tasks/${task.id}` } };

@@ -11,17 +11,22 @@ import {
   buildCapabilityHint,
   CircuitBreaker,
   classifyTaskError,
+  extractFinalAnswer,
   extractPartialText,
+  getCapabilitySchemas,
   isCircuitFailureCode,
   isBareProviderModel,
+  recommendModelForTask,
   resolveReasoningEffort,
   ROUTE_TIERS,
   routeTierForModel,
   selectCapabilityPacks,
   selectFallbackRoute,
   selectTaskRoute,
-  timeoutDelayMs
+  timeoutDelayMs,
+  truncateOutputHeadTail
 } from './task-policy.js';
+import { assertWebhookTarget, postWebhook } from './webhook.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
@@ -136,6 +141,13 @@ class TaskStore {
         if (!Number.isInteger(task.routeAttempt)) task.routeAttempt = 0;
         if (!Array.isArray(task.capabilityPacks)) task.capabilityPacks = [];
         if (typeof task.capabilityHint !== 'string') task.capabilityHint = '';
+        if (!Array.isArray(task.capabilitySchemas)) task.capabilitySchemas = [];
+        if (typeof task.modelTier !== 'string') task.modelTier = 'default';
+        if (!task.modelRecommendation || typeof task.modelRecommendation !== 'object') task.modelRecommendation = null;
+        if (typeof task.webhookUrl !== 'string') task.webhookUrl = '';
+        if (task.webhookDelivery === undefined) task.webhookDelivery = null;
+        if (task.webhookDispatchedRevision === undefined) task.webhookDispatchedRevision = null;
+        if (!Number.isFinite(task.outputOriginalLength)) task.outputOriginalLength = task.output?.length || 0;
         if (!Number.isFinite(task.lastActivityAtMs)) {
           task.lastActivityAtMs = Date.parse(task.updatedAt || task.startedAt || task.createdAt || '') || task.createdAtMs || now;
         }
@@ -213,6 +225,12 @@ class TaskStore {
       routeAttempt: Number.isInteger(input.routeAttempt) ? input.routeAttempt : 0,
       capabilityPacks: Array.isArray(input.capabilityPacks) ? input.capabilityPacks : [],
       capabilityHint: input.capabilityHint || '',
+      capabilitySchemas: Array.isArray(input.capabilitySchemas) ? input.capabilitySchemas : [],
+      modelTier: input.modelTier || 'default',
+      modelRecommendation: input.modelRecommendation || null,
+      webhookUrl: input.webhookUrl || '',
+      webhookDelivery: null,
+      webhookDispatchedRevision: null,
       createdAt: new Date(now).toISOString(),
       createdAtMs: now,
       updatedAt: new Date(now).toISOString(),
@@ -224,6 +242,7 @@ class TaskStore {
       finishedAt: null,
       exitCode: null,
       output: '',
+      outputOriginalLength: 0,
       truncatedOutput: false,
       error: null,
       errorCode: null,
@@ -232,7 +251,8 @@ class TaskStore {
       resultMeta: input.routeTier ? {
         routeTier: input.routeTier,
         circuitState: input.circuitState || 'closed',
-        routeFallback: input.routeFallback || null
+        routeFallback: input.routeFallback || null,
+        modelTier: input.modelTier || 'default'
       } : null,
       finalAnswer: '',
       finalAnswerSource: 'none',
@@ -250,9 +270,11 @@ class TaskStore {
 
   appendOutput(task, data) {
     if (!task || !data || TERMINAL_STATUSES.has(task.status)) return;
-    task.output += String(data);
+    const incoming = String(data);
+    task.outputOriginalLength = (task.outputOriginalLength || 0) + incoming.length;
+    task.output += incoming;
     if (task.output.length > this.maxOutputChars) {
-      task.output = `[earlier output truncated]\n${task.output.slice(-this.maxOutputChars)}`;
+      task.output = truncateOutputHeadTail(task.output, this.maxOutputChars).text;
       task.truncatedOutput = true;
     }
     this.markActivity(task, 'output');
@@ -658,7 +680,16 @@ export function createControlServer(options = {}) {
     if (kind === 'agent' && !String(input.prompt || '').trim() && !(input.files || []).length) {
       throw Object.assign(new Error('prompt or files is required for agent tasks'), { statusCode: 400, code: 'prompt_required' });
     }
-    const model = kind === 'agent' ? String(input.model || '').trim().slice(0, 200) : '';
+    const promptText = input.prompt ? String(input.prompt) : '';
+    const webhookUrl = await assertWebhookTarget(input.webhookUrl, {
+      allowedHosts: Array.isArray(config.webhookAllowedHosts) ? config.webhookAllowedHosts : []
+    });
+    const modelRecommendation = kind === 'agent'
+      ? recommendModelForTask(promptText, { requestedModel: input.model || '' })
+      : null;
+    const model = kind === 'agent'
+      ? String(input.model || modelRecommendation?.model || '').trim().slice(0, 200)
+      : '';
     if (kind === 'agent' && isBareProviderModel(model)) {
       throw Object.assign(new Error(`Bare model name is not allowed: ${model}`), {
         statusCode: 400,
@@ -667,7 +698,7 @@ export function createControlServer(options = {}) {
       });
     }
     const initialReasoningEffort = kind === 'agent'
-      ? resolveReasoningEffort(model, input.reasoningEffort)
+      ? resolveReasoningEffort(model, input.reasoningEffort || modelRecommendation?.reasoningEffort || '')
       : '';
     const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
@@ -681,6 +712,7 @@ export function createControlServer(options = {}) {
       model,
       modelProvider: input.modelProvider || '',
       reasoningEffort: initialReasoningEffort,
+      webhookUrl,
       mode: input.mode || input.deliveryMode || 'queue',
       timeoutSec: clampInt(input.timeoutSec, 5, 7200, kind === 'agent' ? 900 : 120),
       files: (Array.isArray(input.files) ? input.files : []).map((f) => typeof f === 'string' ? f : f?.fileId || '')
@@ -704,10 +736,10 @@ export function createControlServer(options = {}) {
     const reasoningEffort = kind === 'agent' && !input.reasoningEffort && routedModel !== model
       ? resolveReasoningEffort(routedModel, '')
       : initialReasoningEffort;
-    const promptText = input.prompt ? String(input.prompt) : '';
     const capabilityPacks = kind === 'agent'
       ? (Array.isArray(input.capabilityPacks) ? input.capabilityPacks : selectCapabilityPacks(promptText))
       : [];
+    const capabilitySchemas = getCapabilitySchemas(capabilityPacks);
     const capabilityHint = kind === 'agent'
       ? (input.capabilityHint || buildCapabilityHint(capabilityPacks))
       : '';
@@ -763,6 +795,10 @@ export function createControlServer(options = {}) {
       circuitState: routeSelection.circuitState,
       routeFallback: routeSelection.routeFallback,
       capabilityPacks,
+      capabilitySchemas,
+      modelTier: modelRecommendation?.tier || 'default',
+      modelRecommendation,
+      webhookConfigured: Boolean(webhookUrl),
       warnings
     };
     const task = store.create({
@@ -780,6 +816,10 @@ export function createControlServer(options = {}) {
       routeAttempt: 0,
       capabilityPacks,
       capabilityHint,
+      capabilitySchemas,
+      modelTier: modelRecommendation?.tier || 'default',
+      modelRecommendation,
+      webhookUrl,
       idempotencyKey: idemKey,
       idempotencyFingerprint: fingerprint
     }, resolved);
@@ -869,6 +909,70 @@ export function createControlServer(options = {}) {
       });
     }
     if (tasks.length) sendToBridge(bridge, { type: 'runs.reconcile', tasks });
+  }
+
+  function webhookPayload(task) {
+    return {
+      event: 'run.completed',
+      id: task.id,
+      status: task.status,
+      terminal: TERMINAL_STATUSES.has(task.status),
+      revision: task.revision || 0,
+      target: task.target,
+      deviceId: task.deviceId,
+      kind: task.kind,
+      agent: task.agent || null,
+      model: task.model || null,
+      routeTier: task.routeTier || null,
+      circuitState: task.circuitState || null,
+      sessionId: task.sessionId || null,
+      createdAt: task.createdAt,
+      finishedAt: task.finishedAt,
+      error: task.error || null,
+      errorCode: task.errorCode || null,
+      errorSuggestion: task.errorSuggestion || null,
+      finalAnswer: task.finalAnswer || '',
+      finalAnswerSource: task.finalAnswerSource || 'none',
+      finalAnswerMeta: task.finalAnswerMeta || null
+    };
+  }
+
+  function dispatchTaskWebhook(task) {
+    if (!task?.webhookUrl || task.webhookDelivery?.status === 'sending' || task.webhookDelivery?.status === 'delivered') return;
+    task.webhookDispatchedRevision = task.revision || 0;
+    task.webhookDelivery = { status: 'sending', attemptedAt: new Date().toISOString() };
+    store.persistSoon();
+    postWebhook(task.webhookUrl, webhookPayload(task), {
+      allowedHosts: Array.isArray(config.webhookAllowedHosts) ? config.webhookAllowedHosts : [],
+      timeoutMs: Math.max(100, Number(config.webhookTimeoutMs || 5000))
+    }).then((result) => {
+      task.webhookDelivery = {
+        status: 'delivered',
+        httpStatus: result?.status || 0,
+        deliveredAt: new Date().toISOString()
+      };
+      store.audit('webhook_delivered', task);
+      store.persistSoon();
+    }).catch((error) => {
+      task.webhookDelivery = {
+        status: 'failed',
+        errorCode: error.code || 'webhook_failed',
+        failedAt: new Date().toISOString()
+      };
+      store.audit('webhook_failed', task);
+      store.persistSoon();
+    });
+  }
+
+  store.listeners.add((task) => {
+    if (TERMINAL_STATUSES.has(task.status) && task.webhookUrl && task.webhookDispatchedRevision !== (task.revision || 0)) {
+      dispatchTaskWebhook(task);
+    }
+  });
+  for (const task of store.tasks.values()) {
+    if (TERMINAL_STATUSES.has(task.status) && task.webhookUrl && task.webhookDispatchedRevision === null) {
+      dispatchTaskWebhook(task);
+    }
   }
 
   for (const task of store.tasks.values()) {
@@ -964,13 +1068,21 @@ export function createControlServer(options = {}) {
         const rawSource = typeof msg.finalAnswerSource === 'string' ? msg.finalAnswerSource.trim() : '';
         const maxAnswerChars = 50_000;
         const partialAnswer = msg.finalAnswerMeta?.partial === true;
-        const answerEligible = taskForBridge.kind === 'agent'
-          && (status === 'succeeded' || partialAnswer)
-          && rawAnswer.length > 0
-          && rawSource
-          && rawSource !== 'none';
-        const finalAnswer = answerEligible ? rawAnswer.slice(0, maxAnswerChars) : '';
-        const finalAnswerSource = answerEligible ? rawSource : 'none';
+        const providedMeta = msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {};
+        const extractedAnswer = taskForBridge.kind === 'agent'
+          ? extractFinalAnswer({
+              providedAnswer: rawAnswer,
+              providedSource: rawSource,
+              providedMeta,
+              partial: partialAnswer,
+              status,
+              events: Array.isArray(msg.events) ? msg.events : taskForBridge.events,
+              output: taskForBridge.output
+            })
+          : null;
+        const answerEligible = Boolean(extractedAnswer?.text && extractedAnswer?.source && extractedAnswer.source !== 'none');
+        const finalAnswer = answerEligible ? extractedAnswer.text.slice(0, maxAnswerChars) : '';
+        const finalAnswerSource = answerEligible ? extractedAnswer.source : 'none';
         let noAnswerReason = null;
         if (!answerEligible) {
           if (taskForBridge.kind === 'command') noAnswerReason = 'command_output_only';
@@ -980,11 +1092,11 @@ export function createControlServer(options = {}) {
         }
         const finalAnswerMeta = answerEligible
           ? {
-              ...(msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {}),
-              ...(rawAnswer.length > maxAnswerChars ? { truncated: true, originalLength: rawAnswer.length } : {})
+              ...(extractedAnswer.meta || {}),
+              ...(extractedAnswer.text.length > maxAnswerChars ? { truncated: true, originalLength: extractedAnswer.text.length } : {})
             }
           : {
-              ...(msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {}),
+              ...providedMeta,
               reason: noAnswerReason
             };
         const errorText = msg.error || (status === 'succeeded' ? null : taskForBridge.error);
@@ -1202,7 +1314,11 @@ export function createControlServer(options = {}) {
       circuitState: task.circuitState || null,
       routeFallback: task.routeFallback || null,
       routeAttempt: task.routeAttempt || 0,
-      capabilityPacks: Array.isArray(task.capabilityPacks) ? task.capabilityPacks : []
+      capabilityPacks: Array.isArray(task.capabilityPacks) ? task.capabilityPacks : [],
+      capabilitySchemas: Array.isArray(task.capabilitySchemas) ? task.capabilitySchemas : [],
+      modelTier: task.modelTier || 'default',
+      modelRecommendation: task.modelRecommendation || null,
+      webhookDelivery: task.webhookDelivery || null
     };
     if (task.waitingReason) summary.waitingReason = task.waitingReason;
     if (task.unknownReason) summary.unknownReason = task.unknownReason;
@@ -1235,6 +1351,10 @@ export function createControlServer(options = {}) {
       circuitState: task.circuitState || null,
       routeFallback: task.routeFallback || null,
       capabilityPacks: Array.isArray(task.capabilityPacks) ? task.capabilityPacks : [],
+      capabilitySchemas: Array.isArray(task.capabilitySchemas) ? task.capabilitySchemas : [],
+      modelTier: task.modelTier || 'default',
+      modelRecommendation: task.modelRecommendation || null,
+      webhookDelivery: task.webhookDelivery || null,
       resultSummary: task.resultSummary || null,
       resultMeta: task.resultMeta || null,
       eventsCount: Array.isArray(task.events) ? task.events.length : 0,

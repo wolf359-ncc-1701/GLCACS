@@ -9,24 +9,39 @@ export const CAPABILITY_PACKS = [
   {
     id: 'ssh_openwrt',
     tools: ['ssh', 'shell', 'network_diagnostics'],
+    schemas: [
+      { name: 'ssh_exec', description: 'Run a deterministic command on an allowed SSH host.' },
+      { name: 'network_diagnostics', description: 'Inspect interface, route, DNS and service health.' }
+    ],
     pattern: /openwrt|router|路由器|ssh\s+(?:root|admin)@|无线网络|重启网络|wifi/i,
     hint: '优先使用 SSH/shell 与确定性网络诊断命令，不要用浏览器逐项点击路由器界面。'
   },
   {
     id: 'git_repo',
     tools: ['git', 'shell', 'file_read'],
+    schemas: [
+      { name: 'git_inspect', description: 'Read repository status, diff, branches and recent commits.' },
+      { name: 'file_read', description: 'Read bounded repository files before editing.' }
+    ],
     pattern: /\bgit\b|repo(?:sitory)?\b|仓库|分支|\bbranch\b|\bcommit\b|\bdiff\b|提交记录/i,
     hint: '优先使用 git status/diff/log/show 等只读命令确认状态，再用确定性 shell 操作。'
   },
   {
     id: 'http_api',
     tools: ['http', 'shell', 'json'],
+    schemas: [
+      { name: 'http_request', description: 'Call an explicit HTTP endpoint and inspect status/headers.' },
+      { name: 'json_query', description: 'Parse or query a bounded JSON response.' }
+    ],
     pattern: /\bhttps?:\/\/|\bapi\b|接口|curl|webhook|\brest\b/i,
     hint: '优先直接调用 HTTP/API 并解析 JSON，不要通过浏览器 UI 完成可确定执行的 API 操作。'
   },
   {
     id: 'browser_ui',
     tools: ['browser_ui', 'computer_use'],
+    schemas: [
+      { name: 'browser_ui', description: 'Use visual browser interaction only when deterministic tools are insufficient.' }
+    ],
     pattern: /browser|浏览器|网页|页面点击|\bclick\b|\bui\b|界面|打开网页|chrome/i,
     hint: '仅当页面交互无法通过 SSH/HTTP/shell 完成时再使用浏览器 UI，并优先复用已登录会话。'
   }
@@ -181,18 +196,27 @@ export function selectCapabilityPacks(text) {
   const selected = [];
   for (const pack of CAPABILITY_PACKS) {
     if (!pack.pattern.test(prompt)) continue;
-    if (pack.id === 'browser_ui' && selected.length) continue;
     selected.push(pack.id);
   }
   if (!selected.length && /控制台|后台|面板|dashboard|portal/i.test(prompt)) selected.push('browser_ui');
   return selected;
 }
 
+export function getCapabilitySchemas(packs = []) {
+  const active = Array.isArray(packs) ? packs : [];
+  return CAPABILITY_PACKS
+    .filter((pack) => active.includes(pack.id))
+    .flatMap((pack) => pack.schemas.map((schema) => ({ pack: pack.id, ...schema })));
+}
+
 export function buildCapabilityHint(packs = []) {
-  const hints = (Array.isArray(packs) ? packs : [])
-    .map((id) => CAPABILITY_PACKS.find((pack) => pack.id === id)?.hint)
-    .filter(Boolean);
-  return hints.length ? `[确定性执行路径提示]\n${hints.map((hint) => `- ${hint}`).join('\n')}` : '';
+  const active = CAPABILITY_PACKS.filter((pack) => Array.isArray(packs) && packs.includes(pack.id));
+  if (!active.length) return '';
+  const hints = active.map((pack) => `- ${pack.hint}`).join('\n');
+  const schemas = active
+    .flatMap((pack) => pack.schemas.map((schema) => `- ${pack.id}.${schema.name}: ${schema.description}`))
+    .join('\n');
+  return `[确定性执行路径提示]\n${hints}\n[按需工具 schema]\n${schemas}`;
 }
 
 export function normalizeReasoningEffort(value) {
@@ -232,6 +256,184 @@ export function timeoutDelayMs(task, now = Date.now(), graceMs = 30_000) {
   const activityAnchor = Number(task?.lastActivityAtMs || fixedAnchor);
   const anchor = task?.kind === 'agent' ? activityAnchor : fixedAnchor;
   return Math.max(1000, anchor + timeoutMs + graceMs - now);
+}
+
+function safeHead(text, count) {
+  let value = text.slice(0, Math.max(0, count));
+  if (value && /[\uD800-\uDBFF]$/.test(value)) value = value.slice(0, -1);
+  return value;
+}
+
+function safeTail(text, count) {
+  let value = count > 0 ? text.slice(-count) : '';
+  if (value && /^[\uDC00-\uDFFF]/.test(value)) value = value.slice(1);
+  return value;
+}
+
+export function truncateOutputHeadTail(value, maxChars = 2_000_000) {
+  const text = String(value ?? '');
+  const limit = Math.max(128, Number(maxChars) || 2_000_000);
+  if (text.length <= limit) {
+    return { text, truncated: false, originalLength: text.length, omittedChars: 0 };
+  }
+  let headCount = Math.floor(limit / 2);
+  let tailCount = limit - headCount;
+  let marker = '';
+  let omittedChars = 0;
+  for (let index = 0; index < 3; index += 1) {
+    headCount = Math.max(1, headCount);
+    tailCount = Math.max(1, tailCount);
+    omittedChars = Math.max(0, text.length - headCount - tailCount);
+    marker = `\n...[truncated ${omittedChars} chars]...\n`;
+    const overflow = headCount + tailCount + marker.length - limit;
+    if (overflow <= 0) break;
+    tailCount = Math.max(1, tailCount - overflow);
+  }
+  let result = `${safeHead(text, headCount)}${marker}${safeTail(text, tailCount)}`;
+  if (result.length > limit) result = `${result.slice(0, limit - 1)}…`;
+  return { text: result, truncated: true, originalLength: text.length, omittedChars };
+}
+
+function eventAssistantText(event) {
+  const kind = String(event?.kind || event?.type || event?.role || '').toLowerCase();
+  if (!['assistant', 'agent_message', 'agentmessage', 'final', 'final_answer'].includes(kind)) return '';
+  if (typeof event?.text === 'string') return event.text.trim();
+  if (typeof event?.content === 'string') return event.content.trim();
+  if (Array.isArray(event?.content)) {
+    return event.content
+      .map((part) => typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+function structuredOutputAnswers(output) {
+  const answers = [];
+  const lines = String(output || '').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      const item = obj.item || obj.msg?.item;
+      if (item && ['agent_message', 'agentMessage'].includes(item.type) && typeof item.text === 'string' && item.text.trim()) {
+        answers.push({ text: item.text.trim(), itemId: item.id || null });
+      } else if (String(obj.type || '').toLowerCase() === 'assistant' && typeof obj.text === 'string' && obj.text.trim()) {
+        answers.push({ text: obj.text.trim(), itemId: obj.id || null });
+      }
+    } catch {}
+  }
+  return answers;
+}
+
+function markedOutputAnswers(output) {
+  const answers = [];
+  let capture = null;
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const marker = line.match(/^\[(?:助手回复(?::(final_answer|last_message))?|assistant(?::(final_answer|last_message))?|最终答复)\]\s*$/i);
+    if (marker) {
+      capture = [];
+      continue;
+    }
+    if (capture && /^\[[^\]]+\]\s*$/.test(line.trim())) {
+      const text = capture.join('\n').trim();
+      if (text) answers.push({ text, itemId: null });
+      capture = null;
+    } else if (capture) {
+      capture.push(line);
+    }
+  }
+  if (capture) {
+    const text = capture.join('\n').trim();
+    if (text) answers.push({ text, itemId: null });
+  }
+  return answers;
+}
+
+export function extractFinalAnswer({
+  providedAnswer = '',
+  providedSource = '',
+  providedMeta = {},
+  partial = false,
+  status = 'succeeded',
+  events = [],
+  output = ''
+} = {}) {
+  const answer = typeof providedAnswer === 'string' ? providedAnswer.trim() : '';
+  const source = typeof providedSource === 'string' ? providedSource.trim() : '';
+  if (answer && source && source !== 'none' && (status === 'succeeded' || partial === true)) {
+    return { text: answer, source, meta: { ...(providedMeta || {}), ...(partial ? { partial: true } : {}) } };
+  }
+  const eventAnswers = (Array.isArray(events) ? events : [])
+    .map((event) => ({ event, text: eventAssistantText(event) }))
+    .filter((item) => item.text);
+  const preferred = [...eventAnswers].reverse().find((item) =>
+    item.event?.phase === 'final_answer' || item.event?.final === true || item.event?.kind === 'final'
+  );
+  const fromEvents = preferred || eventAnswers.at(-1);
+  if (fromEvents) {
+    const isPartial = status !== 'succeeded';
+    return {
+      text: fromEvents.text,
+      source: isPartial ? 'task.events.assistant_message.partial' : 'task.events.assistant_message',
+      meta: {
+        adapter: 'server',
+        sourceEvent: 'events',
+        fallback: true,
+        itemId: fromEvents.event?.itemId || fromEvents.event?.id || null,
+        ...(isPartial ? { partial: true, reason: `task_${status}` } : {})
+      }
+    };
+  }
+  const outputAnswers = [...structuredOutputAnswers(output), ...markedOutputAnswers(output)];
+  const fromOutput = outputAnswers.at(-1);
+  if (fromOutput) {
+    const isPartial = status !== 'succeeded';
+    return {
+      text: fromOutput.text,
+      source: isPartial ? 'task.output.assistant_message.partial' : 'task.output.assistant_message',
+      meta: {
+        adapter: 'server',
+        sourceEvent: 'output',
+        fallback: true,
+        itemId: fromOutput.itemId,
+        ...(isPartial ? { partial: true, reason: `task_${status}` } : {})
+      }
+    };
+  }
+  return null;
+}
+
+export function recommendModelForTask(prompt, { requestedModel = '' } = {}) {
+  const explicit = String(requestedModel || '').trim();
+  if (explicit) return { model: explicit, reasoningEffort: '', tier: 'explicit', reason: 'requested' };
+  const text = String(prompt || '');
+  if (/实现|修复|调试|debug|重构|代码编辑|改代码|patch|stack trace|编译失败|测试失败|\bbug\b|漏洞|性能优化|benchmark/i.test(text)) {
+    if (/deepseek|大仓库|全仓|跨模块|长上下文|deep context/i.test(text)) {
+      return {
+        model: 'ccs-hfut/DeepSeek-V4.1-Flash',
+        reasoningEffort: 'high',
+        tier: 'strong',
+        reason: 'complex_code_or_debug'
+      };
+    }
+    return {
+      model: 'ccs-hfut/GLM-5.3',
+      reasoningEffort: 'high',
+      tier: 'strong',
+      reason: 'complex_code_or_debug'
+    };
+  }
+  if (/规划|分诊|triage|\bplan(?:ning)?\b|拆分|优先级|总结|摘要|分类|状态检查|健康检查|巡检|只回复|简单问答/i.test(text)) {
+    return {
+      model: 'ccs-opencode/glm-5.3-fast',
+      reasoningEffort: 'low',
+      tier: 'fast',
+      reason: 'planning_or_triage'
+    };
+  }
+  return { model: '', reasoningEffort: '', tier: 'default', reason: 'no_auto_match' };
 }
 
 export function extractPartialText(output, maxChars = 4000) {
