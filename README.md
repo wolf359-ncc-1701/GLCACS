@@ -221,6 +221,12 @@ OpenCode Go 用量由 Mac bridge 在本机只读访问 ccSwitch 数据库并查�
 - Agent 超时按最近一次真实活动续期；软超时先通知 bridge 收尾，仍无结果再兜底。失败或超时任务可保留带 `finalAnswerMeta.partial: true` 的最后有效答复/工具摘要。
 - 任务的 `errorCode`、`errorSuggestion` 会出现在任务详情与 `/api/v1/runs`，常见归类包括 `proxy_502`、`pipe_stale`、`model_invalid`、`reasoning_effort_required`、`auth_expired` 和 `timeout`。
 
+### 进程内熔断与确定性快路径
+
+- 模型线路按 `ccs-hfut/*`（hfut牛福）→ `ccs-opencode/*`（OpenCode Go）→ `cn:*`（WorkBuddy，默认 `cn:dsflash`）分级。连续 `proxy_502` / 连接失败达到 `circuitFailureThreshold` 后打开熔断，`circuitCooldownMs` 冷却后只放行一个 `half-open` 探测请求；成功关闭熔断，失败重新计时。
+- 运行摘要与 `resultMeta` 返回 `routeTier`、`circuitState`、`routeFallback`、`routeAttempt`；发生降级时 `warnings` 包含 `route_fallback`。OpenCode Go 故障时再自动降级到 WorkBuddy，不会对同一故障线路重复重试。
+- `capabilityPacks` 根据任务内容选择 `ssh_openwrt`、`git_repo`、`http_api`、`browser_ui`，并在实际提示中附加确定性执行提示，常规 SSH/HTTP/Git 任务优先使用工具快路径，减少浏览器 UI 点击。
+
 网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
 
 ## 测试与端到端检查

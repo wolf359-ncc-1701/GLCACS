@@ -8,10 +8,18 @@ import { FileStore } from './files.js';
 import { HarnessService } from './harness.js';
 import { PresetStore } from './presets.js';
 import {
+  buildCapabilityHint,
+  CircuitBreaker,
   classifyTaskError,
   extractPartialText,
+  isCircuitFailureCode,
   isBareProviderModel,
   resolveReasoningEffort,
+  ROUTE_TIERS,
+  routeTierForModel,
+  selectCapabilityPacks,
+  selectFallbackRoute,
+  selectTaskRoute,
   timeoutDelayMs
 } from './task-policy.js';
 
@@ -122,6 +130,12 @@ class TaskStore {
         if (task.preflight === undefined) task.preflight = null;
         if (task.errorCode === undefined) task.errorCode = null;
         if (task.errorSuggestion === undefined) task.errorSuggestion = null;
+        if (task.routeTier === undefined) task.routeTier = null;
+        if (task.circuitState === undefined) task.circuitState = null;
+        if (task.routeFallback === undefined) task.routeFallback = null;
+        if (!Number.isInteger(task.routeAttempt)) task.routeAttempt = 0;
+        if (!Array.isArray(task.capabilityPacks)) task.capabilityPacks = [];
+        if (typeof task.capabilityHint !== 'string') task.capabilityHint = '';
         if (!Number.isFinite(task.lastActivityAtMs)) {
           task.lastActivityAtMs = Date.parse(task.updatedAt || task.startedAt || task.createdAt || '') || task.createdAtMs || now;
         }
@@ -193,6 +207,12 @@ class TaskStore {
       unknownReason: null,
       warnings: Array.isArray(input.warnings) ? input.warnings : [],
       preflight: input.preflight || null,
+      routeTier: input.routeTier || null,
+      circuitState: input.circuitState || null,
+      routeFallback: input.routeFallback || null,
+      routeAttempt: Number.isInteger(input.routeAttempt) ? input.routeAttempt : 0,
+      capabilityPacks: Array.isArray(input.capabilityPacks) ? input.capabilityPacks : [],
+      capabilityHint: input.capabilityHint || '',
       createdAt: new Date(now).toISOString(),
       createdAtMs: now,
       updatedAt: new Date(now).toISOString(),
@@ -209,7 +229,11 @@ class TaskStore {
       errorCode: null,
       errorSuggestion: null,
       resultSummary: null,
-      resultMeta: null,
+      resultMeta: input.routeTier ? {
+        routeTier: input.routeTier,
+        circuitState: input.circuitState || 'closed',
+        routeFallback: input.routeFallback || null
+      } : null,
       finalAnswer: '',
       finalAnswerSource: 'none',
       finalAnswerMeta: { reason: 'not_completed' },
@@ -397,6 +421,10 @@ export function createControlServer(options = {}) {
   const recoveryTimers = new Map();
   const timeoutFallbackTimers = new Map();
   const timeoutAnchors = new Map();
+  const routeBreaker = new CircuitBreaker({
+    failureThreshold: Number(config.circuitFailureThreshold || 2),
+    cooldownMs: Number(config.circuitCooldownMs || 30_000)
+  });
   const timeoutGraceMs = Math.max(0, Number(config.timeoutGraceMs ?? 30_000));
   const timeoutFallbackMs = Math.max(100, Number(config.timeoutFallbackMs ?? 15_000));
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -435,7 +463,9 @@ export function createControlServer(options = {}) {
       kind: task.kind,
       agent: task.agent,
       command: task.command,
-      prompt: task.prompt,
+      prompt: task.kind === 'agent' && task.capabilityHint
+        ? `${task.prompt}\n\n${task.capabilityHint}`
+        : task.prompt,
       cwd: task.cwd || undefined,
       timeoutSec: task.timeoutSec,
       sessionId: task.sessionId || undefined,
@@ -448,7 +478,10 @@ export function createControlServer(options = {}) {
       attemptId: task.attemptId,
       runToken: task.runToken,
       recoveryFrom: task.recoveryFrom || undefined,
-      waitingReason: task.waitingReason || undefined
+      waitingReason: task.waitingReason || undefined,
+      routeTier: task.routeTier || undefined,
+      circuitState: task.circuitState || undefined,
+      capabilityPacks: task.capabilityPacks || []
     };
   }
 
@@ -633,7 +666,7 @@ export function createControlServer(options = {}) {
         suggestion: 'Use a provider-prefixed model ID, for example ccs-hfut/GLM-5.3.'
       });
     }
-    const reasoningEffort = kind === 'agent'
+    const initialReasoningEffort = kind === 'agent'
       ? resolveReasoningEffort(model, input.reasoningEffort)
       : '';
     const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
@@ -647,7 +680,7 @@ export function createControlServer(options = {}) {
       sessionTitle: input.sessionTitle || '',
       model,
       modelProvider: input.modelProvider || '',
-      reasoningEffort,
+      reasoningEffort: initialReasoningEffort,
       mode: input.mode || input.deliveryMode || 'queue',
       timeoutSec: clampInt(input.timeoutSec, 5, 7200, kind === 'agent' ? 900 : 120),
       files: (Array.isArray(input.files) ? input.files : []).map((f) => typeof f === 'string' ? f : f?.fileId || '')
@@ -664,8 +697,31 @@ export function createControlServer(options = {}) {
     const resolved = resolveTarget(target);
     if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
     if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
+    const routeSelection = kind === 'agent' && model
+      ? selectTaskRoute(model, routeBreaker, { now: Date.now() })
+      : { model, routeTier: null, circuitState: 'closed', routeFallback: null };
+    const routedModel = routeSelection.model || model;
+    const reasoningEffort = kind === 'agent' && !input.reasoningEffort && routedModel !== model
+      ? resolveReasoningEffort(routedModel, '')
+      : initialReasoningEffort;
+    const promptText = input.prompt ? String(input.prompt) : '';
+    const capabilityPacks = kind === 'agent'
+      ? (Array.isArray(input.capabilityPacks) ? input.capabilityPacks : selectCapabilityPacks(promptText))
+      : [];
+    const capabilityHint = kind === 'agent'
+      ? (input.capabilityHint || buildCapabilityHint(capabilityPacks))
+      : '';
     const warnings = [];
     let pipeAlive = null;
+    if (routeSelection.routeFallback) {
+      const fromLabel = ROUTE_TIERS.find((tier) => tier.id === routeSelection.routeFallback.from)?.label || routeSelection.routeFallback.from;
+      const toLabel = ROUTE_TIERS.find((tier) => tier.id === routeSelection.routeFallback.to)?.label || routeSelection.routeFallback.to;
+      warnings.push({
+        code: 'route_fallback',
+        message: `线路熔断，已从 ${fromLabel} 降级到 ${toLabel}（${routedModel}）。`,
+        suggestion: '冷却期后系统会用 half-open 探测原线路，成功则自动恢复。'
+      });
+    }
     if (kind === 'agent' && resolved.online) {
       const profiles = Array.isArray(resolved.bridge.info.profiles) ? resolved.bridge.info.profiles : [];
       const codexProfile = profiles.find((profile) => profile.name === 'codex' || profile.adapter === 'codex');
@@ -681,7 +737,7 @@ export function createControlServer(options = {}) {
           });
         }
       }
-      if (/^ccs-opencode\//i.test(model)) {
+      if (/^ccs-opencode\//i.test(routedModel)) {
         let snapshot = usageCache.get('opencode-go')?.data || null;
         if (!snapshot) {
           try {
@@ -703,6 +759,10 @@ export function createControlServer(options = {}) {
       bareModelRejected: false,
       reasoningEffort: reasoningEffort || null,
       pipeAlive,
+      routeTier: routeSelection.routeTier,
+      circuitState: routeSelection.circuitState,
+      routeFallback: routeSelection.routeFallback,
+      capabilityPacks,
       warnings
     };
     const task = store.create({
@@ -710,15 +770,81 @@ export function createControlServer(options = {}) {
       prompt: input.prompt ? String(input.prompt) : '',
       command: input.command ? String(input.command) : '',
       agent: kind === 'agent' ? (input.agent || '') : null,
-      model,
+      model: routedModel,
       reasoningEffort,
       warnings,
       preflight,
+      routeTier: routeSelection.routeTier,
+      circuitState: routeSelection.circuitState,
+      routeFallback: routeSelection.routeFallback,
+      routeAttempt: 0,
+      capabilityPacks,
+      capabilityHint,
       idempotencyKey: idemKey,
       idempotencyFingerprint: fingerprint
     }, resolved);
     if (resolved.online) dispatch(task, resolved.bridge);
     return task;
+  }
+
+  function scheduleRouteFallback(task, bridge, errorCode) {
+    if (!task || task.kind !== 'agent' || !isCircuitFailureCode(errorCode)) return false;
+    if ((task.routeAttempt || 0) >= 2) return false;
+    const currentTier = task.routeTier || routeTierForModel(task.model)?.id || null;
+    const fallback = selectFallbackRoute(task.model, currentTier, routeBreaker, { now: Date.now() });
+    if (!fallback) return false;
+    const now = Date.now();
+    const routeFallback = {
+      ...fallback.routeFallback,
+      at: new Date(now).toISOString(),
+      previous: task.routeFallback || null
+    };
+    const fromLabel = ROUTE_TIERS.find((tier) => tier.id === currentTier)?.label || currentTier;
+    const toLabel = ROUTE_TIERS.find((tier) => tier.id === fallback.routeTier)?.label || fallback.routeTier;
+    const warning = {
+      code: 'route_fallback',
+      message: `${fromLabel} 连续故障，已自动切换到 ${toLabel}（${fallback.model}）。`,
+      suggestion: '当前任务使用同一任务 ID 自动重试一次；冷却后会用 half-open 探测恢复原线路。'
+    };
+    const warnings = [...(task.warnings || []), warning];
+    const routeMeta = {
+      routeTier: fallback.routeTier,
+      circuitState: fallback.circuitState,
+      routeFallback,
+      routeAttempt: (task.routeAttempt || 0) + 1
+    };
+    store.transition(task, 'queued', {
+      model: fallback.model,
+      reasoningEffort: resolveReasoningEffort(fallback.model, task.reasoningEffort),
+      routeTier: fallback.routeTier,
+      circuitState: fallback.circuitState,
+      routeFallback,
+      routeAttempt: routeMeta.routeAttempt,
+      attemptId: crypto.randomBytes(8).toString('hex'),
+      runToken: crypto.randomBytes(16).toString('hex'),
+      warnings,
+      preflight: { ...(task.preflight || {}), routeTier: fallback.routeTier, circuitState: fallback.circuitState, routeFallback, warnings },
+      resultMeta: { ...(task.resultMeta || {}), ...routeMeta },
+      error: null,
+      errorCode: null,
+      errorSuggestion: null,
+      resultSummary: null,
+      finalAnswer: '',
+      finalAnswerSource: 'none',
+      finalAnswerMeta: { reason: 'not_completed', routeFallback: true },
+      exitCode: null,
+      startedAt: null,
+      startedAtMs: null,
+      finishedAt: null,
+      timeoutRequestedAt: null,
+      lastActivityAt: new Date(now).toISOString(),
+      lastActivityAtMs: now
+    });
+    const timer = setTimeout(() => {
+      if (task.status === 'queued') dispatch(task, bridge);
+    }, 250);
+    timer.unref?.();
+    return true;
   }
 
   function flushQueuedForBridge(bridge) {
@@ -869,13 +995,31 @@ export function createControlServer(options = {}) {
           kind: taskForBridge.kind,
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : null
         });
+        const circuitTier = taskForBridge.routeTier || routeTierForModel(taskForBridge.model)?.id || null;
+        if (circuitTier) {
+          if (status === 'succeeded') routeBreaker.recordSuccess(circuitTier);
+          else if (isCircuitFailureCode(classifiedError.errorCode)) routeBreaker.recordFailure(circuitTier, Date.now());
+          else routeBreaker.releaseProbe(circuitTier);
+        }
+        taskForBridge.circuitState = circuitTier ? routeBreaker.state(circuitTier) : taskForBridge.circuitState;
+        if (status !== 'succeeded' && scheduleRouteFallback(taskForBridge, bridge, classifiedError.errorCode)) {
+          if (msg.outboxId) sendToBridge(bridge, { type: 'task.result.ack', id: msg.id, outboxId: msg.outboxId, ok: true });
+          break;
+        }
+        const routeMeta = circuitTier ? {
+          routeTier: circuitTier,
+          circuitState: routeBreaker.state(circuitTier),
+          routeFallback: taskForBridge.routeFallback || null,
+          routeAttempt: taskForBridge.routeAttempt || 0
+        } : {};
         store.transition(taskForBridge, status, {
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : (status === 'succeeded' ? 0 : null),
           error: errorText,
           errorCode: classifiedError.errorCode,
           errorSuggestion: classifiedError.errorSuggestion,
           resultSummary: msg.summary ? String(msg.summary).slice(0, 20_000) : null,
-          resultMeta: { ...(taskForBridge.resultMeta || {}), ...(msg.meta || {}) },
+          circuitState: routeMeta.circuitState || taskForBridge.circuitState || null,
+          resultMeta: { ...(taskForBridge.resultMeta || {}), ...routeMeta, ...(msg.meta || {}) },
           finalAnswer,
           finalAnswerSource,
           finalAnswerMeta,
@@ -1053,7 +1197,12 @@ export function createControlServer(options = {}) {
       errorCode: task.errorCode || null,
       errorSuggestion: task.errorSuggestion || null,
       warnings: Array.isArray(task.warnings) ? task.warnings : [],
-      timeoutRequestedAt: task.timeoutRequestedAt || null
+      timeoutRequestedAt: task.timeoutRequestedAt || null,
+      routeTier: task.routeTier || null,
+      circuitState: task.circuitState || null,
+      routeFallback: task.routeFallback || null,
+      routeAttempt: task.routeAttempt || 0,
+      capabilityPacks: Array.isArray(task.capabilityPacks) ? task.capabilityPacks : []
     };
     if (task.waitingReason) summary.waitingReason = task.waitingReason;
     if (task.unknownReason) summary.unknownReason = task.unknownReason;
@@ -1082,6 +1231,10 @@ export function createControlServer(options = {}) {
       errorSuggestion: task.errorSuggestion || null,
       warnings: Array.isArray(task.warnings) ? task.warnings : [],
       preflight: task.preflight || null,
+      routeTier: task.routeTier || null,
+      circuitState: task.circuitState || null,
+      routeFallback: task.routeFallback || null,
+      capabilityPacks: Array.isArray(task.capabilityPacks) ? task.capabilityPacks : [],
       resultSummary: task.resultSummary || null,
       resultMeta: task.resultMeta || null,
       eventsCount: Array.isArray(task.events) ? task.events.length : 0,

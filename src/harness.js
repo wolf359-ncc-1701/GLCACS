@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { parseUploadRequest } from './files.js';
+import { buildCapabilityHint, selectCapabilityPacks } from './task-policy.js';
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -223,12 +224,15 @@ export class HarnessService {
     if (sub === 'messages') {
       const files = opts.files.normalizeRefs(input.files || input.attachments || []);
       const text = String(input.text ?? input.prompt ?? '');
+      const capabilityPacks = selectCapabilityPacks(text);
+      const capabilityHint = buildCapabilityHint(capabilityPacks);
       const mode = (input.mode || input.deliveryMode) === 'steer' ? 'steer' : 'queue';
       const sessionId = input.sessionId === '__new__' ? '' : (input.sessionId || '');
       if (!text.trim() && !files.length) return { status: 400, body: { error: { code: 'empty_message', message: 'text/prompt or files is required' } } };
       if (agent === 'dsh') {
         const waitSec = Number(input.waitSec || 0);
-        const data = await this.callBridge(target, 'messages.send', { ...input, sessionId, sessionTitle: input.sessionTitle || '', text, mode, files }, (waitSec > 0 ? Math.min(120, waitSec) + 20 : 90) * 1000);
+        const effectiveText = capabilityHint ? `${text}\n\n${capabilityHint}` : text;
+        const data = await this.callBridge(target, 'messages.send', { ...input, sessionId, sessionTitle: input.sessionTitle || '', text: effectiveText, capabilityPacks, mode, files }, (waitSec > 0 ? Math.min(120, waitSec) + 20 : 90) * 1000);
         return { status: 200, body: { ok: true, ...data } };
       }
       const task = await opts.createTask({
@@ -236,6 +240,8 @@ export class HarnessService {
         kind: 'agent',
         agent: 'codex',
         prompt: text,
+        capabilityPacks,
+        capabilityHint,
         sessionId: sessionId || '',
         sessionTitle: input.sessionTitle || input.title || '',
         model: input.model || '',

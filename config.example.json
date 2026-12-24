@@ -7,6 +7,8 @@
   "usageTarget": "mac",
   "usageCacheMs": 45000,
   "usageLowPercent": 15,
+  "circuitFailureThreshold": 2,
+  "circuitCooldownMs": 30000,
   "expectedDevices": [
     {
       "id": "desktop-pl0iie1",

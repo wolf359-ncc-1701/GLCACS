@@ -207,6 +207,73 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   assert.equal(offline.status, 409);
   ws.close();
 });
+test('Server opens route circuit and automatically falls back hfut to OpenCode Go', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-circuit-'));
+  const control = createControlServer({
+    dataDir: dir,
+    config: { ...testConfig(), circuitFailureThreshold: 1, circuitCooldownMs: 5000, recoveryGraceMs: 5000 },
+    secrets
+  });
+  const address = await control.listen(0, '127.0.0.1');
+  const base = `http://127.0.0.1:${address.port}`;
+  const headers = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
+  const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
+  const starts = [];
+  const messages = [];
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(String(raw));
+    messages.push(msg);
+    if (msg.type !== 'task.start') return;
+    starts.push({ id: msg.task.id, model: msg.task.model });
+    const attempt = { attemptId: msg.task.attemptId, runToken: msg.task.runToken };
+    if (msg.task.model.startsWith('ccs-hfut/')) {
+      setTimeout(() => ws.send(JSON.stringify({
+        type: 'task.result', id: msg.task.id, ...attempt, outboxId: `fail-${starts.length}`,
+        status: 'failed', error: 'HTTP 502 Bad Gateway', exitCode: 1
+      })), 10);
+    } else {
+      setTimeout(() => ws.send(JSON.stringify({
+        type: 'task.result', id: msg.task.id, ...attempt, outboxId: `ok-${starts.length}`,
+        status: 'succeeded', exitCode: 0, finalAnswer: `ROUTE_OK:${msg.task.model}`,
+        finalAnswerSource: 'test.assistant_message'
+      })), 10);
+    }
+  });
+  ws.on('open', () => ws.send(JSON.stringify({
+    type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin', profiles: []
+  })));
+  await waitFor(() => messages.some((msg) => msg.type === 'hello.ack'));
+
+  const create = async () => (await (await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', model: 'ccs-hfut/GLM-5.3', prompt: 'router fast path' })
+  })).json()).task;
+  const waitTask = async (id) => (await (await fetch(`${base}/api/tasks/${id}/wait?timeoutSec=5`, { headers })).json()).task;
+  const first = await create();
+  const firstDone = await waitTask(first.id);
+  assert.equal(firstDone.status, 'succeeded');
+  assert.equal(firstDone.model, 'ccs-opencode/glm-5.3');
+  assert.equal(firstDone.routeTier, 'opencode');
+  assert.equal(firstDone.routeAttempt, 1);
+  assert.equal(firstDone.routeFallback.from, 'hfut');
+  assert.equal(firstDone.routeFallback.to, 'opencode');
+  assert.ok(firstDone.warnings.some((warning) => warning.code === 'route_fallback'));
+  assert.equal(firstDone.resultMeta.circuitState, 'closed');
+  assert.deepEqual(starts.filter((item) => item.id === first.id).map((item) => item.model), [
+    'ccs-hfut/GLM-5.3',
+    'ccs-opencode/glm-5.3'
+  ]);
+
+  const second = await create();
+  assert.equal(second.model, 'ccs-opencode/glm-5.3');
+  assert.equal(second.routeFallback.reason, 'circuit_open');
+  assert.ok(second.warnings.some((warning) => warning.code === 'route_fallback'));
+  const secondDone = await waitTask(second.id);
+  assert.equal(secondDone.status, 'succeeded');
+  assert.deepEqual(starts.filter((item) => item.id === second.id).map((item) => item.model), ['ccs-opencode/glm-5.3']);
+  ws.close();
+  await control.close();
+});
 test('v1 run API supports compact summaries, ETag, long-poll results and cached usage', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-v1-'));
   const control = createControlServer({
