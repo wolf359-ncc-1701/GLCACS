@@ -199,7 +199,7 @@ bridge 在本地 `runtime/active-runs.json` 保存活动任务摘要，终态先
 
 ### 只读追踪与用量 API
 
-`/api/v1/*` 接受浏览器 `consoleToken`，也接受 `data/secrets.json` 中的只读 `apiToken`，只支持 GET：
+`/api/v1/*` 只支持 GET。`consoleToken` 是完整管理密钥；`runsToken` 仅允许 `runs:read`，`usageToken` 仅允许 `usage:read`，旧 `apiToken` 保留为两种只读权限的兼容密钥。令牌保存在 `data/secrets.json`：
 
 ```text
 GET /api/v1/runs/<id>
@@ -212,6 +212,14 @@ GET /api/v1/usage/opencode-go
 运行摘要只返回状态、revision、时间、会话和错误等紧凑字段，不返回 `output`、`events` 或 `prompt`；单任务摘要支持 ETag/If-None-Match。结果接口单独返回 `finalAnswer`、来源和错误。长轮询在 revision 增长、进入终态、`waiting_human` 或 `unknown` 时返回。
 
 OpenCode Go 用量由 Mac bridge 在本机只读访问 ccSwitch 数据库并查询其内置 `token_plan/opencode_go` 对应的官方 usage 接口。控制服务只接收 `rolling/weekly/monthly` 的百分比、剩余百分比、状态和重置时间，不返回 API Key；结果默认缓存 45 秒，多个并发请求合并为一次探测。
+
+### 预检、思考档位与超时保底
+
+- `POST /api/tasks` 与 Codex `POST /api/harness/messages` 支持 `reasoningEffort`。合法值为 `none/minimal/low/medium/high/xhigh/max/ultra`；`ccs-hfut/GLM-5.3` 和 `ccs-opencode/GLM-5.3` 缺省时分别补 `high`/`max`。
+- 不带 provider 前缀且带版本号的裸模型（如 `glm-5.3`）直接返回 `400 model_invalid`；无效思考档位返回 `400 invalid_reasoning_effort`。
+- 派发前会检查 Codex App Pipe 状态；使用 `ccs-opencode/*` 且 OpenCode Go 最低剩余额度不超过 `usageLowPercent` 时，任务 `warnings` 会建议切换 `ccs-hfut/` 线路，但不会阻断执行。
+- Agent 超时按最近一次真实活动续期；软超时先通知 bridge 收尾，仍无结果再兜底。失败或超时任务可保留带 `finalAnswerMeta.partial: true` 的最后有效答复/工具摘要。
+- 任务的 `errorCode`、`errorSuggestion` 会出现在任务详情与 `/api/v1/runs`，常见归类包括 `proxy_502`、`pipe_stale`、`model_invalid`、`reasoning_effort_required`、`auth_expired` 和 `timeout`。
 
 网页任务详情把最终答复置顶并支持“复制最终回复”。原始输出、`reasoning`、`functionCall`、`functionCallOutput` 等过程日志默认折叠；终端命令的输出默认展开并标注为“命令输出（非智能体最终答复）”。
 

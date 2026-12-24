@@ -231,7 +231,7 @@ export class DshClient {
     try { await this.rpc('session/cancel', { request: { sessionId } }); } catch {}
   }
 
-  async runPrompt({ prompt, sessionId = '', cwd = '', timeoutSec = 900, onOutput = () => {}, signal }) {
+  async runPrompt({ prompt, sessionId = '', cwd = '', timeoutSec = 900, onOutput = () => {}, onActivity = () => {}, signal }) {
     if (this.sessionFile) this.loadSessionFile();
     if (!(await this.ensureAuth(signal))) {
       throw new DshError('DSH is not paired yet. Run bridge/dsh-pair.mjs and approve the code in DSH Settings -> Remote connection.', 'DSH_AUTH_REQUIRED');
@@ -261,17 +261,17 @@ export class DshClient {
       }
     }, signal);
 
-    const deadline = Date.now() + timeoutSec * 1000;
+    let lastActivityAt = Date.now();
     const seenTexts = [];
     const events = [];
     const seenEventKeys = new Set();
     let lastAssistantText = '';
-    while (Date.now() < deadline) {
+    while (Date.now() - lastActivityAt < timeoutSec * 1000) {
       if (signal?.aborted) {
         await this.cancelSession(activeSession);
         return { status: 'cancelled', sessionId: activeSession, meta, error: 'Cancelled by user', finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'cancelled', stopReason: 'cancelled' } };
       }
-      const remaining = Math.max(500, Math.min(25_000, deadline - Date.now()));
+      const remaining = Math.max(500, Math.min(25_000, lastActivityAt + timeoutSec * 1000 - Date.now()));
       let waited;
       try {
         waited = await this.rpc('session/wait', {
@@ -291,6 +291,10 @@ export class DshClient {
         return left - right;
       });
       const extracted = extractAssistantText(records);
+      if (records.length) {
+        lastActivityAt = Date.now();
+        onActivity('dsh-wait');
+      }
       for (const event of extracted.events) {
         const key = `${event.kind}:${event.text || JSON.stringify(event.data || '')}`;
         if (seenEventKeys.has(key)) continue;
@@ -339,7 +343,19 @@ export class DshClient {
       }
     }
     await this.cancelSession(activeSession);
-    return { status: 'timeout', sessionId: activeSession, meta: { ...meta, stopReason: 'timeout' }, error: `DSH task exceeded ${timeoutSec}s`, finalAnswer: '', finalAnswerSource: 'none', finalAnswerMeta: { reason: 'timeout', stopReason: 'timeout' } };
+    const partial = lastAssistantText.trim();
+    return {
+      status: 'timeout',
+      sessionId: activeSession,
+      meta: { ...meta, stopReason: 'timeout' },
+      events: events.slice(0, 1000),
+      error: `DSH task exceeded ${timeoutSec}s idle timeout`,
+      finalAnswer: partial,
+      finalAnswerSource: partial ? 'dsh.assistant_message.partial_timeout' : 'none',
+      finalAnswerMeta: partial
+        ? { adapter: 'dsh', sessionId: activeSession, partial: true, reason: 'task_timeout', stopReason: 'timeout' }
+        : { reason: 'timeout', stopReason: 'timeout' }
+    };
   }
 }
 

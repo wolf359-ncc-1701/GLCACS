@@ -86,6 +86,18 @@
             </div>
             <label for="model-custom-input">自定义模型 ID（可选，优先于下拉框）</label>
             <input id="model-custom-input" type="text" placeholder="例如：ccs-opencode/deepseek-v4.1-flash">
+            <label for="reasoning-effort-select">思考档位（reasoning_effort）</label>
+            <select id="reasoning-effort-select" name="reasoningEffort">
+              <option value="">模型默认</option>
+              <option value="none">none（关闭思考）</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low（轻量）</option>
+              <option value="medium">medium</option>
+              <option value="high">high（深入）</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max（最大）</option>
+              <option value="ultra">ultra（极限）</option>
+            </select>
             <label for="provider-input">模型提供方（可选）</label>
             <input id="provider-input" name="modelProvider" type="text" placeholder="留空使用默认提供方">
             <label for="delivery-mode-select">发送方式（排队 / 插队）</label>

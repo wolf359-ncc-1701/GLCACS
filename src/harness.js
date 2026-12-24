@@ -231,7 +231,7 @@ export class HarnessService {
         const data = await this.callBridge(target, 'messages.send', { ...input, sessionId, sessionTitle: input.sessionTitle || '', text, mode, files }, (waitSec > 0 ? Math.min(120, waitSec) + 20 : 90) * 1000);
         return { status: 200, body: { ok: true, ...data } };
       }
-      const task = opts.createTask({
+      const task = await opts.createTask({
         target,
         kind: 'agent',
         agent: 'codex',
@@ -245,7 +245,8 @@ export class HarnessService {
         deliveryMode: mode,
         files,
         cwd: input.cwd || '',
-        timeoutSec: input.timeoutSec || 900
+        timeoutSec: input.timeoutSec || 900,
+        idempotencyKey: input.idempotencyKey || ''
       });
       return { status: 201, body: { ok: true, accepted: true, taskId: task.id, sessionId, mode, task: opts.publicTask(task), detail: `/api/tasks/${task.id}` } };
     }

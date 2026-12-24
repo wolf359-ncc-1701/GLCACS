@@ -263,22 +263,28 @@ export class DshHarness {
         let lastAssistantText = '';
         const waitSec = Number(payload.waitSec || 0);
         if (waitSec > 0) {
-          const deadline = Date.now() + Math.min(120, waitSec) * 1000;
+          const idleTimeoutMs = Math.min(7200, waitSec) * 1000;
+          let lastActivityAt = Date.now();
           let state = null;
           let pieces = [];
           let events = [];
           const seenEventKeys = new Set();
-          while (Date.now() < deadline) {
+          while (Date.now() - lastActivityAt < idleTimeoutMs) {
             if (payload.signal?.aborted) {
               await this.client.cancelSession(sessionId);
               result.cancelled = true;
               break;
             }
-            const remain = Math.max(500, Math.min(15_000, deadline - Date.now()));
+            const remain = Math.max(500, Math.min(15_000, lastActivityAt + idleTimeoutMs - Date.now()));
             try {
               const w = await this.client.rpc('session/wait', { request: { sessionId, timeoutMs: remain } });
               state = w.state;
-              const ex = extractAssistantText([...(w.output?.records || [])].sort((a, b) => Number(a.event?.seq || 0) - Number(b.event?.seq || 0)));
+              const records = [...(w.output?.records || [])].sort((a, b) => Number(a.event?.seq || 0) - Number(b.event?.seq || 0));
+              if (records.length) {
+                lastActivityAt = Date.now();
+                payload.onActivity?.('dsh-wait');
+              }
+              const ex = extractAssistantText(records);
               if (ex.text) pieces.push(ex.text);
               for (const event of ex.events) {
                 const key = `${event.kind}:${event.text || JSON.stringify(event.data || '')}`;
@@ -293,13 +299,19 @@ export class DshHarness {
           result.state = state;
           result.text = pieces.join('\n\n');
           result.events = events.slice(0, 1000);
+          result.timedOut = !result.cancelled && !result.stopReason;
         }
         const answer = !result.cancelled && result.stopReason === 'idle' ? lastAssistantText.trim() : '';
-        result.finalAnswer = answer;
-        result.finalAnswerSource = answer ? 'dsh.assistant_message' : 'none';
+        const partial = result.timedOut ? (lastAssistantText || result.text || '').trim() : '';
+        result.finalAnswer = answer || partial;
+        result.finalAnswerSource = answer
+          ? 'dsh.assistant_message'
+          : partial ? 'dsh.assistant_message.partial_timeout' : 'none';
         result.finalAnswerMeta = answer
           ? { adapter: 'dsh', sessionId, stopReason: 'idle', sourceEvent: 'assistant/message' }
-          : { reason: result.cancelled ? 'cancelled' : result.stopReason === 'input-required' ? 'input_required' : result.stopReason ? 'incomplete' : 'not_waited' };
+          : partial
+            ? { adapter: 'dsh', sessionId, partial: true, reason: 'task_timeout', stopReason: 'timeout' }
+            : { reason: result.cancelled ? 'cancelled' : result.stopReason === 'input-required' ? 'input_required' : result.stopReason ? 'incomplete' : 'not_waited' };
         return result;
       }
       case 'sessions.cancel':

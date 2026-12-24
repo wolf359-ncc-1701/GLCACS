@@ -256,9 +256,23 @@ export class CodexStore {
   async listModels() {
     const cfg = this.readConfig();
     const found = new Map();
-    const addModel = (id, label = '', source = '', provider = '', reasoningEffort = '') => {
+    const addModel = (id, label = '', source = '', provider = '', reasoningEffort = '', reasoningEfforts = []) => {
       if (!id || typeof id !== 'string') return;
-      if (!found.has(id)) found.set(id, { id, label: label || id, provider: provider || cfg.modelProvider || 'custom', source, reasoningEffort });
+      const efforts = [...new Set((Array.isArray(reasoningEfforts) ? reasoningEfforts : []).map((entry) => {
+        const value = typeof entry === 'string' ? entry : entry?.effort;
+        return typeof value === 'string' ? value.trim().toLowerCase() : '';
+      }).filter(Boolean))];
+      if (!found.has(id)) {
+        found.set(id, {
+          id,
+          label: label || id,
+          provider: provider || cfg.modelProvider || 'custom',
+          source,
+          reasoningEffort,
+          reasoningEfforts: efforts,
+          reasoningRequired: Boolean(efforts.length && !efforts.includes('none') && reasoningEffort)
+        });
+      }
     };
     const configuredCatalog = cfg.catalogPath ? (path.isAbsolute(cfg.catalogPath) ? cfg.catalogPath : path.join(this.codexHome, cfg.catalogPath)) : '';
     const catalogFiles = [configuredCatalog, path.join(this.codexHome, 'cc-switch-model-catalog.json'), path.join(this.codexHome, 'models_cache.json')].filter(Boolean);
@@ -267,7 +281,14 @@ export class CodexStore {
         const data = JSON.parse(fs.readFileSync(file, 'utf8'));
         for (const item of data.models || []) {
           const slug = item.slug || item.id || item.model;
-          addModel(slug, item.display_name || item.name || slug, path.basename(file), '', item.default_reasoning_level || '');
+          addModel(
+            slug,
+            item.display_name || item.name || slug,
+            path.basename(file),
+            '',
+            item.default_reasoning_level || item.default_reasoning_effort || '',
+            item.supported_reasoning_levels || []
+          );
         }
       } catch {}
     }

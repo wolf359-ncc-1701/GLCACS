@@ -47,7 +47,12 @@ function makeCodexFixture() {
   db.close();
   fs.writeFileSync(path.join(home, 'config.toml'), 'model = "deepseek-test"\nmodel_provider = "custom"\nmodel_catalog_json = \'catalog.json\'\n[model_providers.custom]\nname = "custom"\n');
   fs.writeFileSync(path.join(home, 'catalog.json'), JSON.stringify({ models: [
-    { slug: 'deepseek-test', display_name: 'DeepSeek Test' },
+    {
+      slug: 'deepseek-test',
+      display_name: 'DeepSeek Test',
+      default_reasoning_level: 'high',
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }]
+    },
     { slug: 'deepseek-pro', display_name: 'DeepSeek Pro' },
     { slug: 'kimi-test', display_name: 'Kimi' }
   ] }));
@@ -67,6 +72,10 @@ test('CodexStore reads display titles, history tools and resolves DeepSeek model
   assert.equal(history.session.model, 'deepseek-test');
   const models = await store.listModels();
   assert.ok(models.models.some((m) => m.id === 'deepseek-pro'));
+  const deepseek = models.models.find((m) => m.id === 'deepseek-test');
+  assert.equal(deepseek.reasoningEffort, 'high');
+  assert.deepEqual(deepseek.reasoningEfforts, ['low', 'high', 'max']);
+  assert.equal(deepseek.reasoningRequired, true);
   const resolved = await store.resolveModel('deepseek-pro');
   assert.equal(resolved.id, 'deepseek-pro');
 });
@@ -341,6 +350,35 @@ test('App-pipe turn tracking handles steer merged into the same running turn ID'
   assert.ok(result.events.some((e) => e.kind === 'assistant' && e.text === 'MERGED_STEER_OK'));
   assert.ok(result.events.some((e) => e.kind === 'timing'));
   assert.ok(!result.summary.includes('old partial'));
+});
+test('App-pipe idle timeout preserves the last valid partial answer', async () => {
+  const bridge = new BridgeAgent({ token: 'tok', deviceId: 'win', serverUrl: 'ws://127.0.0.1:1/ws/bridge' });
+  const sent = [];
+  bridge.send = (msg) => { sent.push(msg); return true; };
+  let reads = 0;
+  bridge._appPipe = {
+    callTool: async (tool) => {
+      if (tool === 'read_thread') {
+        reads += 1;
+        if (reads === 1) return { turns: [] };
+        return {
+          turns: [{
+            id: 'turn-timeout',
+            status: 'inProgress',
+            items: [{ type: 'agentMessage', id: 'partial-msg', text: `PARTIAL_${reads}` }]
+          }]
+        };
+      }
+      return {};
+    }
+  };
+  const record = { task: { id: 'task-timeout', prompt: 'long task', timeoutSec: 0.05 }, termination: null, lastActivityAtMs: Date.now() };
+  await bridge.runCodexViaAppPipe(record, {}, { resumeId: 's1', modelUsed: '', thinking: '', prompt: 'long task', localFiles: [] });
+  const result = sent.find((message) => message.type === 'task.result');
+  assert.equal(result.status, 'timeout');
+  assert.match(result.finalAnswer, /^PARTIAL_/);
+  assert.equal(result.finalAnswerSource, 'codex-app.assistant_message.partial_timeout');
+  assert.equal(result.finalAnswerMeta.partial, true);
 });
 test('Bridge persists active runs and terminal result outbox until server ack', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glcacs-bridge-runtime-'));

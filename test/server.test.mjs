@@ -8,7 +8,13 @@ import { createControlServer } from '../src/server.js';
 import { BridgeAgent } from '../bridge/bridge.mjs';
 import { DshClient, extractAssistantText, pairDsh } from '../bridge/dsh-client.mjs';
 import { defaultProfiles } from '../bridge/bridge.mjs';
-const secrets = { bridgeToken: 'B'.repeat(43), consoleToken: 'C'.repeat(43), apiToken: 'A'.repeat(43) };
+const secrets = {
+  bridgeToken: 'B'.repeat(43),
+  consoleToken: 'C'.repeat(43),
+  apiToken: 'A'.repeat(43),
+  runsToken: 'R'.repeat(43),
+  usageToken: 'U'.repeat(43)
+};
 async function waitFor(predicate, timeoutMs = 5000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -69,6 +75,18 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
             type: 'task.result', id: msg.task.id, ...attempt, status: 'succeeded', exitCode: 0,
             finalAnswer: 'ANSWER_WITHOUT_SOURCE', events: []
           }));
+        } else if (msg.task.prompt === 'timeout partial') {
+          ws.send(JSON.stringify({
+            type: 'task.result', id: msg.task.id, ...attempt, status: 'timeout', exitCode: null,
+            error: 'Task exceeded 900s idle timeout', finalAnswer: 'PARTIAL_LAST_ANSWER',
+            finalAnswerSource: 'test.assistant_message.partial_timeout',
+            finalAnswerMeta: { partial: true, reason: 'task_timeout' }, events: []
+          }));
+        } else if (msg.task.prompt === 'proxy fail') {
+          ws.send(JSON.stringify({
+            type: 'task.result', id: msg.task.id, ...attempt, status: 'failed', exitCode: 1,
+            error: 'CC Switch local proxy failed: HTTP 502 Bad Gateway', events: []
+          }));
         } else if (msg.task.kind === 'agent') {
           ws.send(JSON.stringify({
             type: 'task.result', id: msg.task.id, ...attempt, status: 'succeeded', exitCode: 0,
@@ -84,7 +102,7 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   });
   ws.on('open', () => ws.send(JSON.stringify({
     type: 'hello', token: secrets.bridgeToken, deviceId: 'mac', name: 'Mac', aliases: ['mac'], platform: 'darwin',
-    profiles: [{ name: 'codex', label: 'Codex', type: 'process', available: true }]
+    profiles: [{ name: 'codex', label: 'Codex', type: 'process', adapter: 'codex', available: true, pipePreferred: true, pipeAlive: false }]
   })));
   await waitFor(() => messages.some((m) => m.type === 'hello.ack'));
   const createdRes = await fetch(`${base}/api/tasks`, {
@@ -130,6 +148,40 @@ test('HTTP auth, bridge protocol, task dispatch, output, wait and offline behavi
   assert.equal(noSource.finalAnswer, '');
   assert.equal(noSource.finalAnswerSource, 'none');
   assert.equal(noSource.finalAnswerMeta.reason, 'missing_source');
+  const partial = await runAgent('timeout partial');
+  assert.equal(partial.status, 'timeout');
+  assert.equal(partial.finalAnswer, 'PARTIAL_LAST_ANSWER');
+  assert.equal(partial.finalAnswerSource, 'test.assistant_message.partial_timeout');
+  assert.equal(partial.finalAnswerMeta.partial, true);
+  assert.equal(partial.errorCode, 'timeout');
+  assert.ok(partial.errorSuggestion);
+  const proxy = await runAgent('proxy fail');
+  assert.equal(proxy.status, 'failed');
+  assert.equal(proxy.errorCode, 'proxy_502');
+  assert.match(proxy.errorSuggestion, /ccs-hfut|CC Switch/);
+  const bareRes = await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', model: 'glm-5.3', prompt: 'bare model' })
+  });
+  assert.equal(bareRes.status, 400);
+  const bare = await bareRes.json();
+  assert.equal(bare.error.code, 'model_invalid');
+  assert.ok(bare.error.suggestion);
+  const forcedRes = await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', model: 'ccs-hfut/GLM-5.3', prompt: 'forced effort' })
+  });
+  assert.equal(forcedRes.status, 201);
+  const forced = await forcedRes.json();
+  assert.equal(forced.task.reasoningEffort, 'high');
+  assert.ok(forced.task.warnings.some((warning) => warning.code === 'pipe_stale'));
+  await fetch(`${base}/api/tasks/${forced.task.id}/wait?timeoutSec=5`, { headers: authHeaders });
+  const invalidEffort = await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', prompt: 'bad effort', reasoningEffort: 'extreme' })
+  });
+  assert.equal(invalidEffort.status, 400);
+  assert.equal((await invalidEffort.json()).error.code, 'invalid_reasoning_effort');
   const idemBody = { target: 'mac', kind: 'command', command: 'echo idem', idempotencyKey: 'idem-key-1' };
   const idem1 = await (await fetch(`${base}/api/tasks`, {
     method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(idemBody)
@@ -166,7 +218,12 @@ test('v1 run API supports compact summaries, ETag, long-poll results and cached 
   const base = `http://127.0.0.1:${address.port}`;
   const consoleHeaders = { Authorization: `Bearer ${secrets.consoleToken}`, 'Content-Type': 'application/json' };
   const apiHeaders = { Authorization: `Bearer ${secrets.apiToken}` };
+  const runsHeaders = { Authorization: `Bearer ${secrets.runsToken}` };
+  const usageHeaders = { Authorization: `Bearer ${secrets.usageToken}` };
   assert.equal((await fetch(`${base}/api/v1/runs`)).status, 401);
+  assert.equal((await fetch(`${base}/api/v1/runs`, { headers: runsHeaders })).status, 200);
+  assert.equal((await fetch(`${base}/api/v1/usage`, { headers: runsHeaders })).status, 403);
+  assert.equal((await fetch(`${base}/api/v1/runs`, { headers: usageHeaders })).status, 403);
   const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws/bridge`);
   const messages = [];
   let startedTask = null;
@@ -264,7 +321,7 @@ test('v1 run API supports compact summaries, ETag, long-poll results and cached 
   assert.equal(activeAfter.items.some((item) => item.id === startedTask.id), false);
 
   const [usageA, usageB] = await Promise.all([
-    fetch(`${base}/api/v1/usage/opencode-go`, { headers: apiHeaders }).then((response) => response.json()),
+    fetch(`${base}/api/v1/usage/opencode-go`, { headers: usageHeaders }).then((response) => response.json()),
     fetch(`${base}/api/v1/usage`, { headers: apiHeaders }).then((response) => response.json())
   ]);
   assert.equal(usageRequests, 1);
@@ -273,6 +330,14 @@ test('v1 run API supports compact summaries, ETag, long-poll results and cached 
   assert.equal(usageA.windows.rolling.remainingPercent, 29);
   assert.equal(usageB.windows.weekly.usedPercent, 91);
   assert.equal(JSON.stringify(usageA).includes(secrets.apiToken), false);
+  assert.equal(JSON.stringify(usageA).includes(secrets.usageToken), false);
+  const lowQuotaRes = await fetch(`${base}/api/tasks`, {
+    method: 'POST', headers: consoleHeaders,
+    body: JSON.stringify({ target: 'mac', kind: 'agent', agent: 'codex', model: 'ccs-opencode/deepseek-v4.1-flash', prompt: 'quota preflight' })
+  });
+  assert.equal(lowQuotaRes.status, 201);
+  const lowQuota = await lowQuotaRes.json();
+  assert.ok(lowQuota.task.warnings.some((warning) => warning.code === 'opencode_quota_low'));
   ws.close();
   await control.close();
 });

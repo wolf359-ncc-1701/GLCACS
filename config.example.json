@@ -6,6 +6,7 @@
   "recoveryGraceMs": 60000,
   "usageTarget": "mac",
   "usageCacheMs": 45000,
+  "usageLowPercent": 15,
   "expectedDevices": [
     {
       "id": "desktop-pl0iie1",

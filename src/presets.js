@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeReasoningEffort } from './task-policy.js';
 function cleanString(value, maxLength = 200) {
   return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
@@ -19,6 +20,7 @@ function sanitize(input = {}) {
   const mode = input.mode === 'steer' ? 'steer' : 'queue';
   const timeoutRaw = Number(input.timeoutSec);
   const timeoutSec = Number.isFinite(timeoutRaw) ? Math.min(7200, Math.max(5, Math.round(timeoutRaw))) : 900;
+  const reasoningEffort = normalizeReasoningEffort(input.reasoningEffort);
   return {
     name,
     target,
@@ -28,7 +30,7 @@ function sanitize(input = {}) {
     sessionTitle: cleanString(input.sessionTitle, 160),
     model: cleanString(input.model, 200),
     modelProvider: cleanString(input.modelProvider, 100),
-    reasoningEffort: cleanString(input.reasoningEffort, 40),
+    reasoningEffort,
     mode,
     cwd: cleanString(input.cwd, 500),
     timeoutSec

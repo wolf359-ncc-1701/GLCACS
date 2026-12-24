@@ -7,6 +7,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { FileStore } from './files.js';
 import { HarnessService } from './harness.js';
 import { PresetStore } from './presets.js';
+import {
+  classifyTaskError,
+  extractPartialText,
+  isBareProviderModel,
+  resolveReasoningEffort,
+  timeoutDelayMs
+} from './task-policy.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'src', 'public');
@@ -45,9 +52,11 @@ export function loadSecrets(dataDir, env = process.env) {
   const secrets = {
     bridgeToken: env.GLCACS_BRIDGE_TOKEN || stored.bridgeToken || crypto.randomBytes(32).toString('base64url'),
     consoleToken: env.GLCACS_CONSOLE_TOKEN || stored.consoleToken || crypto.randomBytes(32).toString('base64url'),
-    apiToken: env.GLCACS_API_TOKEN || stored.apiToken || crypto.randomBytes(32).toString('base64url')
+    apiToken: env.GLCACS_API_TOKEN || stored.apiToken || crypto.randomBytes(32).toString('base64url'),
+    runsToken: env.GLCACS_RUNS_TOKEN || stored.runsToken || crypto.randomBytes(32).toString('base64url'),
+    usageToken: env.GLCACS_USAGE_TOKEN || stored.usageToken || crypto.randomBytes(32).toString('base64url')
   };
-  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN || !env.GLCACS_API_TOKEN) {
+  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN || !env.GLCACS_API_TOKEN || !env.GLCACS_RUNS_TOKEN || !env.GLCACS_USAGE_TOKEN) {
     atomicWrite(file, JSON.stringify({ ...stored, ...secrets }, null, 2));
     try { fs.chmodSync(file, 0o600); } catch {}
   }
@@ -109,6 +118,15 @@ class TaskStore {
         if (!task.attemptId) task.attemptId = crypto.randomBytes(8).toString('hex');
         if (!task.runToken) task.runToken = crypto.randomBytes(16).toString('hex');
         if (!Number.isInteger(task.revision) || task.revision < 0) task.revision = 0;
+        if (!Array.isArray(task.warnings)) task.warnings = [];
+        if (task.preflight === undefined) task.preflight = null;
+        if (task.errorCode === undefined) task.errorCode = null;
+        if (task.errorSuggestion === undefined) task.errorSuggestion = null;
+        if (!Number.isFinite(task.lastActivityAtMs)) {
+          task.lastActivityAtMs = Date.parse(task.updatedAt || task.startedAt || task.createdAt || '') || task.createdAtMs || now;
+        }
+        if (!Number.isFinite(task.startedAtMs)) task.startedAtMs = Date.parse(task.startedAt || '') || null;
+        if (!task.lastActivityAt) task.lastActivityAt = new Date(task.lastActivityAtMs).toISOString();
         if (['queued', 'running', 'waiting_human'].includes(task.status)) {
           task.recoveryFrom = task.status;
           task.status = 'recovering';
@@ -173,15 +191,23 @@ class TaskStore {
       recoveryDeadlineAt: null,
       waitingReason: null,
       unknownReason: null,
+      warnings: Array.isArray(input.warnings) ? input.warnings : [],
+      preflight: input.preflight || null,
       createdAt: new Date(now).toISOString(),
       createdAtMs: now,
       updatedAt: new Date(now).toISOString(),
+      lastActivityAt: new Date(now).toISOString(),
+      lastActivityAtMs: now,
+      timeoutRequestedAt: null,
       startedAt: null,
+      startedAtMs: null,
       finishedAt: null,
       exitCode: null,
       output: '',
       truncatedOutput: false,
       error: null,
+      errorCode: null,
+      errorSuggestion: null,
       resultSummary: null,
       resultMeta: null,
       finalAnswer: '',
@@ -205,6 +231,16 @@ class TaskStore {
       task.output = `[earlier output truncated]\n${task.output.slice(-this.maxOutputChars)}`;
       task.truncatedOutput = true;
     }
+    this.markActivity(task, 'output');
+    this.persistSoon();
+  }
+
+  markActivity(task, source = 'activity') {
+    if (!task || TERMINAL_STATUSES.has(task.status)) return;
+    const now = Date.now();
+    task.lastActivityAtMs = now;
+    task.lastActivityAt = new Date(now).toISOString();
+    task.activitySource = source;
     this.persistSoon();
   }
 
@@ -214,7 +250,8 @@ class TaskStore {
     const before = JSON.stringify([
       task.status, task.resultMeta, task.sessionId, task.error, task.waitingReason,
       task.recoveryFrom, task.recoveryReason, task.recoveryDeadlineAt, task.unknownReason,
-      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta
+      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta,
+      task.errorCode, task.errorSuggestion, task.warnings, task.timeoutRequestedAt
     ]);
     task.status = status;
     Object.assign(task, patch);
@@ -222,10 +259,14 @@ class TaskStore {
     const after = JSON.stringify([
       task.status, task.resultMeta, task.sessionId, task.error, task.waitingReason,
       task.recoveryFrom, task.recoveryReason, task.recoveryDeadlineAt, task.unknownReason,
-      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta
+      task.finalAnswer, task.finalAnswerSource, task.finalAnswerMeta,
+      task.errorCode, task.errorSuggestion, task.warnings, task.timeoutRequestedAt
     ]);
     if (before !== after) task.revision = (task.revision || 0) + 1;
-    if (status === 'running' && !task.startedAt) task.startedAt = new Date().toISOString();
+    if (status === 'running' && !task.startedAt) {
+      task.startedAt = new Date().toISOString();
+      task.startedAtMs = Date.now();
+    }
     if (TERMINAL_STATUSES.has(status)) {
       task.finishedAt = new Date().toISOString();
       this.clearTimer(task.id);
@@ -243,12 +284,12 @@ class TaskStore {
     for (const listener of this.listeners) listener(task);
   }
 
-  scheduleTimeout(task, onTimeout, extraMs = 30_000) {
+  scheduleTimeout(task, onTimeout, extraMs = 30_000, delayMs = null) {
     this.clearTimer(task.id);
     const timer = setTimeout(() => {
       this.timers.delete(task.id);
       onTimeout(task);
-    }, task.timeoutSec * 1000 + extraMs);
+    }, delayMs ?? (task.timeoutSec * 1000 + extraMs));
     timer.unref?.();
     this.timers.set(task.id, timer);
   }
@@ -320,8 +361,8 @@ function sendJson(res, statusCode, value) {
   res.end(JSON.stringify(value));
 }
 
-function sendError(res, statusCode, code, message) {
-  sendJson(res, statusCode, { error: { code, message } });
+function sendError(res, statusCode, code, message, extra = {}) {
+  sendJson(res, statusCode, { error: { code, message, ...extra } });
 }
 
 async function readJsonBody(req, maxBytes = 1_000_000) {
@@ -354,6 +395,10 @@ export function createControlServer(options = {}) {
   const bridgeSockets = new Map();
   const authFailures = new Map();
   const recoveryTimers = new Map();
+  const timeoutFallbackTimers = new Map();
+  const timeoutAnchors = new Map();
+  const timeoutGraceMs = Math.max(0, Number(config.timeoutGraceMs ?? 30_000));
+  const timeoutFallbackMs = Math.max(100, Number(config.timeoutFallbackMs ?? 15_000));
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
   let server = null;
 
@@ -425,8 +470,11 @@ export function createControlServer(options = {}) {
       recoveryTimers.delete(task.id);
       if (task.status !== 'recovering') return;
       const reason = task.recoveryReason || 'bridge_unavailable';
+      const error = task.error || `Task state unknown after recovery deadline (${reason})`;
+      const classified = classifyTaskError({ status: 'failed', error, output: task.output, kind: task.kind });
       store.transition(task, 'unknown', {
-        error: task.error || `Task state unknown after recovery deadline (${reason})`,
+        error,
+        ...classified,
         unknownReason: reason
       });
     }, delayMs);
@@ -437,6 +485,8 @@ export function createControlServer(options = {}) {
   function beginRecovery(task, reason) {
     if (!task || TERMINAL_STATUSES.has(task.status)) return;
     store.clearTimer(task.id);
+    clearTimeoutFallback(task.id);
+    timeoutAnchors.delete(task.id);
     const now = Date.now();
     const previous = ['queued', 'running', 'waiting_human'].includes(task.status)
       ? task.status
@@ -451,11 +501,52 @@ export function createControlServer(options = {}) {
     scheduleRecoveryExpiry(task);
   }
 
-  function armTaskTimeout(task, bridge) {
-    store.scheduleTimeout(task, (expired) => {
-      sendToBridge(bridge, { type: 'task.cancel', id: expired.id, attemptId: expired.attemptId, runToken: expired.runToken, reason: 'timeout' });
-      store.transition(expired, 'timeout', { error: `Task exceeded ${expired.timeoutSec}s timeout` });
+  function clearTimeoutFallback(taskId) {
+    const timer = timeoutFallbackTimers.get(taskId);
+    if (timer) clearTimeout(timer);
+    timeoutFallbackTimers.delete(taskId);
+  }
+
+  function requestTaskTimeout(task, bridge) {
+    if (!task || TERMINAL_STATUSES.has(task.status) || timeoutFallbackTimers.has(task.id)) return;
+    task.timeoutRequestedAt = new Date().toISOString();
+    store.touch(task);
+    sendToBridge(bridge, {
+      type: 'task.cancel',
+      id: task.id,
+      attemptId: task.attemptId,
+      runToken: task.runToken,
+      reason: 'timeout'
     });
+    const timer = setTimeout(() => {
+      timeoutFallbackTimers.delete(task.id);
+      if (TERMINAL_STATUSES.has(task.status)) return;
+      const error = `Task exceeded ${task.timeoutSec}s idle timeout`;
+      const classified = classifyTaskError({ status: 'timeout', error, output: task.output, kind: task.kind });
+      const partial = task.kind === 'agent' ? extractPartialText(task.output) : '';
+      store.transition(task, 'timeout', {
+        error,
+        ...classified,
+        timeoutRequestedAt: task.timeoutRequestedAt,
+        ...(partial ? {
+          finalAnswer: partial.slice(0, 50_000),
+          finalAnswerSource: 'server.output.partial_timeout',
+          finalAnswerMeta: { partial: true, reason: 'task_timeout', source: 'output_fallback' }
+        } : {})
+      });
+    }, timeoutFallbackMs);
+    timer.unref?.();
+    timeoutFallbackTimers.set(task.id, timer);
+  }
+
+  function armTaskTimeout(task, bridge) {
+    if (!task || TERMINAL_STATUSES.has(task.status)) return;
+    const anchorKey = task.kind === 'agent'
+      ? `${task.lastActivityAtMs || 0}:${task.startedAtMs || 0}`
+      : `${task.startedAtMs || task.createdAtMs || 0}`;
+    if (timeoutAnchors.get(task.id) === anchorKey && store.timers.has(task.id)) return;
+    timeoutAnchors.set(task.id, anchorKey);
+    store.scheduleTimeout(task, (expired) => requestTaskTimeout(expired, bridge), 0, timeoutDelayMs(task, Date.now(), timeoutGraceMs));
   }
 
   function restoreTaskState(task, status, details = {}) {
@@ -463,6 +554,8 @@ export function createControlServer(options = {}) {
     if (!['queued', 'running', 'waiting_human', 'unknown'].includes(status)) return;
     clearRecoveryTimer(task.id);
     store.clearTimer(task.id);
+    clearTimeoutFallback(task.id);
+    timeoutAnchors.delete(task.id);
     const patch = {
       recoveryFrom: null,
       recoveryReason: null,
@@ -507,7 +600,23 @@ export function createControlServer(options = {}) {
     return sent;
   }
 
-  function createAndDispatch(input) {
+  function lowQuotaWarning(snapshot) {
+    if (!snapshot || snapshot.stale === true) return null;
+    const windows = Object.entries(snapshot.windows || {})
+      .filter(([, value]) => Number.isFinite(value?.remainingPercent))
+      .sort(([, left], [, right]) => left.remainingPercent - right.remainingPercent);
+    if (!windows.length) return null;
+    const [name, window] = windows[0];
+    const threshold = Math.max(0, Number(config.usageLowPercent ?? 15));
+    if (window.remainingPercent > threshold) return null;
+    return {
+      code: 'opencode_quota_low',
+      message: `OpenCode Go 额度偏低（${name} 剩余 ${window.remainingPercent}%）`,
+      suggestion: '建议优先改用 ccs-hfut/ 牛福线路，例如 ccs-hfut/GLM-5.3 或 ccs-hfut/DeepSeek-V4.1-Flash。'
+    };
+  }
+
+  async function createAndDispatch(input) {
     const target = String(input.target || '').trim();
     if (!target) throw Object.assign(new Error('target is required'), { statusCode: 400, code: 'target_required' });
     const kind = input.kind || (input.command ? 'command' : 'agent');
@@ -516,6 +625,17 @@ export function createControlServer(options = {}) {
     if (kind === 'agent' && !String(input.prompt || '').trim() && !(input.files || []).length) {
       throw Object.assign(new Error('prompt or files is required for agent tasks'), { statusCode: 400, code: 'prompt_required' });
     }
+    const model = kind === 'agent' ? String(input.model || '').trim().slice(0, 200) : '';
+    if (kind === 'agent' && isBareProviderModel(model)) {
+      throw Object.assign(new Error(`Bare model name is not allowed: ${model}`), {
+        statusCode: 400,
+        code: 'model_invalid',
+        suggestion: 'Use a provider-prefixed model ID, for example ccs-hfut/GLM-5.3.'
+      });
+    }
+    const reasoningEffort = kind === 'agent'
+      ? resolveReasoningEffort(model, input.reasoningEffort)
+      : '';
     const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
       target, kind,
@@ -525,9 +645,9 @@ export function createControlServer(options = {}) {
       cwd: input.cwd || '',
       sessionId: input.sessionId || '',
       sessionTitle: input.sessionTitle || '',
-      model: input.model || '',
+      model,
       modelProvider: input.modelProvider || '',
-      reasoningEffort: input.reasoningEffort || '',
+      reasoningEffort,
       mode: input.mode || input.deliveryMode || 'queue',
       timeoutSec: clampInt(input.timeoutSec, 5, 7200, kind === 'agent' ? 900 : 120),
       files: (Array.isArray(input.files) ? input.files : []).map((f) => typeof f === 'string' ? f : f?.fileId || '')
@@ -544,10 +664,56 @@ export function createControlServer(options = {}) {
     const resolved = resolveTarget(target);
     if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
     if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
+    const warnings = [];
+    let pipeAlive = null;
+    if (kind === 'agent' && resolved.online) {
+      const profiles = Array.isArray(resolved.bridge.info.profiles) ? resolved.bridge.info.profiles : [];
+      const codexProfile = profiles.find((profile) => profile.name === 'codex' || profile.adapter === 'codex');
+      if (codexProfile && codexProfile.pipePreferred !== false && typeof codexProfile.pipeAlive === 'boolean') {
+        pipeAlive = codexProfile.pipeAlive;
+        if (!pipeAlive) {
+          warnings.push({
+            code: 'pipe_stale',
+            message: '目标节点 Codex App Pipe 当前不可用，任务将回退 CLI。',
+            suggestion: input.sessionId
+              ? '如需安全续写 Codex App 历史对话，请先重新打开或重启 Codex App。'
+              : '新对话可继续执行；需要 App 原生能力时再刷新 Codex App Pipe。'
+          });
+        }
+      }
+      if (/^ccs-opencode\//i.test(model)) {
+        let snapshot = usageCache.get('opencode-go')?.data || null;
+        if (!snapshot) {
+          try {
+            snapshot = await Promise.race([
+              readOpenCodeUsage(),
+              new Promise((resolve) => {
+                const timer = setTimeout(() => resolve(null), 1500);
+                timer.unref?.();
+              })
+            ]);
+          } catch {}
+        }
+        const quotaWarning = lowQuotaWarning(snapshot);
+        if (quotaWarning) warnings.push(quotaWarning);
+      }
+    }
+    const preflight = {
+      checkedAt: new Date().toISOString(),
+      bareModelRejected: false,
+      reasoningEffort: reasoningEffort || null,
+      pipeAlive,
+      warnings
+    };
     const task = store.create({
       ...input, target, kind,
       prompt: input.prompt ? String(input.prompt) : '',
       command: input.command ? String(input.command) : '',
+      agent: kind === 'agent' ? (input.agent || '') : null,
+      model,
+      reasoningEffort,
+      warnings,
+      preflight,
       idempotencyKey: idemKey,
       idempotencyFingerprint: fingerprint
     }, resolved);
@@ -589,6 +755,13 @@ export function createControlServer(options = {}) {
     try { msg = JSON.parse(String(raw)); } catch { return; }
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'ping') {
+      if (typeof msg.pipeAlive === 'boolean') {
+        const codexProfile = (bridge.info.profiles || []).find((profile) => profile.name === 'codex' || profile.adapter === 'codex');
+        if (codexProfile) {
+          codexProfile.pipeAlive = msg.pipeAlive;
+          codexProfile.pipeCheckedAt = msg.pipeCheckedAt || null;
+        }
+      }
       reconcileSnapshot(bridge, msg.activeRuns);
       sendToBridge(bridge, { type: 'pong', time: new Date().toISOString() });
       return;
@@ -620,6 +793,7 @@ export function createControlServer(options = {}) {
     }
     switch (msg.type) {
       case 'task.accepted':
+        store.markActivity(taskForBridge, 'accepted');
         restoreTaskState(taskForBridge, 'running');
         armTaskTimeout(taskForBridge, bridge);
         break;
@@ -627,11 +801,18 @@ export function createControlServer(options = {}) {
         if (taskForBridge && msg.meta && typeof msg.meta === 'object') {
           taskForBridge.resultMeta = { ...(taskForBridge.resultMeta || {}), ...msg.meta };
           if (msg.meta.externalSessionId) taskForBridge.sessionId = String(msg.meta.externalSessionId);
+          store.markActivity(taskForBridge, 'meta');
           store.touch(taskForBridge);
+          armTaskTimeout(taskForBridge, bridge);
         }
         break;
       case 'task.output':
         store.appendOutput(taskForBridge, msg.data);
+        armTaskTimeout(taskForBridge, bridge);
+        break;
+      case 'task.activity':
+        store.markActivity(taskForBridge, String(msg.source || 'bridge_activity').slice(0, 40));
+        armTaskTimeout(taskForBridge, bridge);
         break;
       case 'task.state': {
         const state = String(msg.status || '');
@@ -641,17 +822,27 @@ export function createControlServer(options = {}) {
           error: msg.error,
           sessionId: msg.meta?.externalSessionId || msg.sessionId
         });
-        if (state === 'running') armTaskTimeout(taskForBridge, bridge);
+        if (state === 'running') {
+          store.markActivity(taskForBridge, 'state_running');
+          armTaskTimeout(taskForBridge, bridge);
+        }
         break;
       }
       case 'task.result': {
         clearRecoveryTimer(taskForBridge.id);
+        clearTimeoutFallback(taskForBridge.id);
+        timeoutAnchors.delete(taskForBridge.id);
         const status = TERMINAL_STATUSES.has(msg.status) ? msg.status : 'failed';
         if (Array.isArray(msg.events)) taskForBridge.events = msg.events.slice(0, 2000);
         const rawAnswer = typeof msg.finalAnswer === 'string' ? msg.finalAnswer.trim() : '';
         const rawSource = typeof msg.finalAnswerSource === 'string' ? msg.finalAnswerSource.trim() : '';
         const maxAnswerChars = 50_000;
-        const answerEligible = taskForBridge.kind === 'agent' && status === 'succeeded' && rawAnswer.length > 0 && rawSource && rawSource !== 'none';
+        const partialAnswer = msg.finalAnswerMeta?.partial === true;
+        const answerEligible = taskForBridge.kind === 'agent'
+          && (status === 'succeeded' || partialAnswer)
+          && rawAnswer.length > 0
+          && rawSource
+          && rawSource !== 'none';
         const finalAnswer = answerEligible ? rawAnswer.slice(0, maxAnswerChars) : '';
         const finalAnswerSource = answerEligible ? rawSource : 'none';
         let noAnswerReason = null;
@@ -670,9 +861,19 @@ export function createControlServer(options = {}) {
               ...(msg.finalAnswerMeta && typeof msg.finalAnswerMeta === 'object' ? msg.finalAnswerMeta : {}),
               reason: noAnswerReason
             };
+        const errorText = msg.error || (status === 'succeeded' ? null : taskForBridge.error);
+        const classifiedError = classifyTaskError({
+          status,
+          error: errorText,
+          output: `${taskForBridge.output || ''}\n${msg.summary || ''}\n${rawAnswer}`,
+          kind: taskForBridge.kind,
+          exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : null
+        });
         store.transition(taskForBridge, status, {
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : (status === 'succeeded' ? 0 : null),
-          error: msg.error || (status === 'succeeded' ? null : taskForBridge.error),
+          error: errorText,
+          errorCode: classifiedError.errorCode,
+          errorSuggestion: classifiedError.errorSuggestion,
           resultSummary: msg.summary ? String(msg.summary).slice(0, 20_000) : null,
           resultMeta: { ...(taskForBridge.resultMeta || {}), ...(msg.meta || {}) },
           finalAnswer,
@@ -683,7 +884,8 @@ export function createControlServer(options = {}) {
           recoveringSince: null,
           recoveryDeadlineAt: null,
           waitingReason: null,
-          unknownReason: null
+          unknownReason: null,
+          timeoutRequestedAt: null
         });
         if (msg.outboxId) sendToBridge(bridge, { type: 'task.result.ack', id: msg.id, outboxId: msg.outboxId, ok: true });
         break;
@@ -777,7 +979,7 @@ export function createControlServer(options = {}) {
     return requireAuth(req, res);
   }
 
-  function requireReadAuth(req, res) {
+  function requireScope(req, res, scope) {
     const ip = req.socket.remoteAddress || 'unknown';
     const now = Date.now();
     const recent = (authFailures.get(ip) || []).filter((t) => now - t < 60_000);
@@ -787,6 +989,14 @@ export function createControlServer(options = {}) {
     }
     const bearer = bearerFrom(req);
     if (safeEqual(bearer, secrets.consoleToken) || (secrets.apiToken && safeEqual(bearer, secrets.apiToken))) return true;
+    if (scope === 'runs:read' && secrets.runsToken && safeEqual(bearer, secrets.runsToken)) return true;
+    if (scope === 'usage:read' && secrets.usageToken && safeEqual(bearer, secrets.usageToken)) return true;
+    const knownReadToken = (secrets.runsToken && safeEqual(bearer, secrets.runsToken))
+      || (secrets.usageToken && safeEqual(bearer, secrets.usageToken));
+    if (knownReadToken) {
+      sendError(res, 403, 'insufficient_scope', `Token does not grant ${scope}`);
+      return false;
+    }
     recent.push(now);
     authFailures.set(ip, recent);
     sendError(res, 401, 'unauthorized', 'Bearer token required');
@@ -836,9 +1046,14 @@ export function createControlServer(options = {}) {
       updatedAt: task.updatedAt || task.createdAt,
       startedAt: task.startedAt || null,
       finishedAt: task.finishedAt || null,
+      lastActivityAt: task.lastActivityAt || task.updatedAt || task.createdAt,
       hasFinalAnswer: Boolean(task.finalAnswer),
       finalAnswerChars: typeof task.finalAnswer === 'string' ? task.finalAnswer.length : 0,
-      error: task.error || null
+      error: task.error || null,
+      errorCode: task.errorCode || null,
+      errorSuggestion: task.errorSuggestion || null,
+      warnings: Array.isArray(task.warnings) ? task.warnings : [],
+      timeoutRequestedAt: task.timeoutRequestedAt || null
     };
     if (task.waitingReason) summary.waitingReason = task.waitingReason;
     if (task.unknownReason) summary.unknownReason = task.unknownReason;
@@ -863,6 +1078,10 @@ export function createControlServer(options = {}) {
       finalAnswerSource: task.finalAnswerSource || 'none',
       finalAnswerMeta: task.finalAnswerMeta || null,
       error: task.error || null,
+      errorCode: task.errorCode || null,
+      errorSuggestion: task.errorSuggestion || null,
+      warnings: Array.isArray(task.warnings) ? task.warnings : [],
+      preflight: task.preflight || null,
       resultSummary: task.resultSummary || null,
       resultMeta: task.resultMeta || null,
       eventsCount: Array.isArray(task.events) ? task.events.length : 0,
@@ -917,7 +1136,8 @@ export function createControlServer(options = {}) {
       res.setHeader('Allow', 'GET');
       return sendError(res, 405, 'method_not_allowed', 'Only GET is supported');
     }
-    if (!requireReadAuth(req, res)) return;
+    const requiredScope = url.pathname.startsWith('/api/v1/usage') ? 'usage:read' : 'runs:read';
+    if (!requireScope(req, res, requiredScope)) return;
 
     if (url.pathname === '/api/v1/usage' || url.pathname === '/api/v1/usage/opencode-go') {
       const provider = url.searchParams.get('provider') || 'opencode-go';
@@ -995,15 +1215,20 @@ export function createControlServer(options = {}) {
         aliases: item.aliases || [],
         online: false,
         profiles: [],
+        pipeAlive: null,
         defaultCwd: ''
       });
     }
     for (const bridge of bridges.values()) {
+      const profiles = Array.isArray(bridge.info.profiles) ? bridge.info.profiles : [];
+      const codexProfile = profiles.find((profile) => profile.name === 'codex' || profile.adapter === 'codex');
       known.set(bridge.info.deviceId, {
         ...bridge.info,
         id: bridge.info.deviceId,
         label: bridge.info.name || bridge.info.deviceId,
         online: true,
+        profiles,
+        pipeAlive: typeof codexProfile?.pipeAlive === 'boolean' ? codexProfile.pipeAlive : null,
         lastSeen: new Date(bridge.lastSeen).toISOString()
       });
     }
@@ -1056,7 +1281,7 @@ export function createControlServer(options = {}) {
       const input = await readJsonBody(req);
       const idemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 200) : '';
       const existingBefore = idemKey ? store.findByIdempotencyKey(idemKey) : null;
-      const task = createAndDispatch(input);
+      const task = await createAndDispatch(input);
       return sendJson(res, 201, { task: publicSummary(task), detail: `/api/tasks/${task.id}`, deduplicated: Boolean(existingBefore && existingBefore.id === task.id) });
     }
     const match = url.pathname.match(/^\/api\/tasks\/([a-f0-9]+)(\/cancel|\/wait)?$/);
@@ -1126,7 +1351,15 @@ export function createControlServer(options = {}) {
       if (url.pathname.startsWith('/api/')) await handleApi(req, res, url);
       else serveStatic(req, res, url);
     } catch (error) {
-      if (!res.headersSent) sendJson(res, error.statusCode || 500, { error: { code: error.code || 'request_error', message: error.message || 'Internal error' } });
+      if (!res.headersSent) {
+        sendJson(res, error.statusCode || 500, {
+          error: {
+            code: error.code || 'request_error',
+            message: error.message || 'Internal error',
+            ...(error.suggestion ? { suggestion: error.suggestion } : {})
+          }
+        });
+      }
       else res.end();
     }
   });
@@ -1158,7 +1391,10 @@ export function createControlServer(options = {}) {
     close() {
       for (const timer of store.timers.values()) clearTimeout(timer);
       for (const timer of recoveryTimers.values()) clearTimeout(timer);
+      for (const timer of timeoutFallbackTimers.values()) clearTimeout(timer);
       recoveryTimers.clear();
+      timeoutFallbackTimers.clear();
+      timeoutAnchors.clear();
       clearInterval(staleInterval);
       for (const ws of bridgeSockets.keys()) ws.terminate();
       store.flush();

@@ -39,7 +39,10 @@ const state = {
   presets: [],
   presetsLoaded: false,
   reusedFiles: [],
-  rerunInFlight: new Set()
+  rerunInFlight: new Set(),
+  rerunKeys: new Map(),
+  pendingSubmission: null,
+  pendingUploads: null
 };
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -57,22 +60,74 @@ function icon(name) {
   return el('i', { 'data-lucide': name });
 }
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {})
+  const { timeoutMs = 0, signal: externalSignal, ...fetchOptions } = options;
+  const controller = timeoutMs ? new AbortController() : null;
+  let timedOut = false;
+  let timer = null;
+  const onExternalAbort = () => controller?.abort();
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  if (controller && timeoutMs) {
+    timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  }
+  let response;
+  try {
+    response = await fetch(path, {
+      ...fetchOptions,
+      signal: controller?.signal || externalSignal,
+      headers: {
+        ...(fetchOptions.body && !(fetchOptions.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(fetchOptions.headers || {})
+      }
+    });
+  } catch (error) {
+    if (timedOut) {
+      const timeoutError = new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+      timeoutError.code = 'request_timeout';
+      timeoutError.suggestion = '按钮已恢复，可直接重试；系统会复用同一幂等键避免重复任务。';
+      throw timeoutError;
     }
-  });
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
   if (response.status === 401) {
     sessionStorage.removeItem(SESSION_KEY);
     showAuth('访问密钥无效，请重新输入。');
     throw new Error('Unauthorized');
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error?.message || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data.error?.message || `HTTP ${response.status}`);
+    error.code = data.error?.code || `http_${response.status}`;
+    error.suggestion = data.error?.suggestion || (response.status === 503 ? '服务暂时不可用，按钮已恢复，可直接重试并使用同一幂等键。' : '');
+    error.status = response.status;
+    throw error;
+  }
   return data;
+}
+
+function apiErrorText(error) {
+  return [error?.message || String(error), error?.code ? `[${error.code}]` : '', error?.suggestion || '']
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function warningSummary(warnings) {
+  if (!Array.isArray(warnings) || !warnings.length) return '';
+  return `预检提醒：${warnings.map((warning) => `${warning.message || warning.code}${warning.suggestion ? `（${warning.suggestion}）` : ''}`).join('；')}`;
+}
+
+function formSubmissionKey(payload) {
+  const fingerprint = JSON.stringify({ ...payload, idempotencyKey: undefined });
+  if (state.pendingSubmission?.fingerprint === fingerprint) return state.pendingSubmission.key;
+  const key = payload.idempotencyKey || newIdempotencyKey();
+  state.pendingSubmission = { fingerprint, key, createdAt: Date.now() };
+  return key;
 }
 async function copyText(text) {
   try {
@@ -218,7 +273,7 @@ function renderTaskList() {
         el('span', { class: `status-pill ${task.status}`, text: STATUS_TEXT[task.status] || task.status })
       ]),
       el('div', { class: 'task-preview', text: `${task.deviceId || task.target} · ${preview}` }),
-      el('div', { class: 'task-time', text: `${task.kind === 'command' ? '命令' : (task.agent || 'agent')} · ${formatTime(task.createdAt)}` })
+      el('div', { class: 'task-time', text: `${task.kind === 'command' ? '命令' : (task.agent || 'agent')} · ${formatTime(task.createdAt)}${task.errorCode ? ` · ${task.errorCode}` : ''}` })
     ]);
     row.addEventListener('click', () => selectTask(task.id));
     const reuseButton = el('button', {
@@ -318,7 +373,8 @@ function renderDetail() {
       finalPre.hidden = false;
       finalPre.textContent = answer;
       finalEmpty.hidden = true;
-      finalSource.textContent = task.finalAnswerSource && task.finalAnswerSource !== 'none' ? `来源：${task.finalAnswerSource}` : '';
+      const sourcePrefix = task.finalAnswerMeta?.partial ? '阶段性答复 · ' : '';
+      finalSource.textContent = task.finalAnswerSource && task.finalAnswerSource !== 'none' ? `${sourcePrefix}来源：${task.finalAnswerSource}` : '';
       copyFinal.disabled = false;
     } else {
       finalPre.hidden = true;
@@ -349,6 +405,9 @@ function renderDetail() {
   if (sessionId) pairs.push(['外部会话', sessionId]);
   const performanceText = formatPerformance(task.resultMeta?.performance);
   if (performanceText) pairs.push(['分段耗时', performanceText]);
+  if (Array.isArray(task.warnings) && task.warnings.length) {
+    pairs.push(['预检提醒', task.warnings.map((warning) => `${warning.code}: ${warning.message} ${warning.suggestion || ''}`.trim()).join('；')]);
+  }
   for (const [key, value] of pairs) {
     meta.append(el('div', {}, [el('dt', { text: key }), el('dd', { text: value })]));
   }
@@ -360,7 +419,9 @@ function renderDetail() {
   pre.textContent = task.output || (task.status === 'queued' ? '任务正在排队…' : '等待输出…');
   if (stick) pre.scrollTop = pre.scrollHeight;
   $('detail-error').hidden = !task.error;
-  $('detail-error').textContent = task.error || '';
+  $('detail-error').textContent = task.error
+    ? [task.errorCode ? `[${task.errorCode}]` : '', task.error, task.errorSuggestion ? `建议：${task.errorSuggestion}` : ''].filter(Boolean).join('\n')
+    : '';
 }
 function currentAgentName() {
   const value = $('agent-select').value;
@@ -467,8 +528,29 @@ async function loadModels() {
       select.append(el('option', { value: m.id, text: `${m.label || m.id} · ${m.id}` }));
     }
     if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+    applyReasoningDefaultForModel({ clearUnsupported: false });
   } catch (error) {
     $('model-select').replaceChildren(el('option', { value: '', text: `模型加载失败：${error.message}` }));
+  }
+}
+
+function applyReasoningDefaultForModel({ clearUnsupported = false } = {}) {
+  const select = $('reasoning-effort-select');
+  if (!select) return;
+  const modelId = $('model-custom-input').value.trim() || $('model-select').value;
+  const model = state.models.find((item) => item.id === modelId);
+  const forcedFallback = /^ccs-hfut\/glm-5\.3(?:-flash)?$/i.test(modelId)
+    ? 'high'
+    : /^ccs-opencode\/glm-5\.3(?:-fast)?$/i.test(modelId) ? 'max' : '';
+  const required = Boolean(model?.reasoningRequired || forcedFallback);
+  if (required) {
+    const preferred = model?.reasoningEffort || forcedFallback;
+    if ([...select.options].some((option) => option.value === preferred)) select.value = preferred;
+    return;
+  }
+  if (clearUnsupported && select.value) {
+    const supported = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts : [];
+    if (supported.length && !supported.includes(select.value)) select.value = '';
   }
 }
 async function loadPermissions() {
@@ -572,6 +654,11 @@ async function applyParamsToForm(params, { preservePrompt = false, clearAttachme
       }
     }
     if (Object.hasOwn(params, 'modelProvider')) $('provider-input').value = params.modelProvider || '';
+    if (Object.hasOwn(params, 'reasoningEffort')) {
+      const effort = params.reasoningEffort || '';
+      $('reasoning-effort-select').value = [...$('reasoning-effort-select').options].some((option) => option.value === effort) ? effort : '';
+    }
+    applyReasoningDefaultForModel({ clearUnsupported: false });
     if (params.sessionId && params.sessionId !== '__new__') {
       const found = state.sessions.find((s) => s.sessionId === params.sessionId);
       ensureSessionOption(params.sessionId, params.sessionTitle || found?.title || '当前选择');
@@ -628,17 +715,24 @@ async function rerunTask(taskId, button = null) {
       reasoningEffort: task.reasoningEffort || undefined,
       mode: task.mode || 'queue',
       files: kind === 'command' ? undefined : (Array.isArray(task.files) ? task.files : []),
-      idempotencyKey: newIdempotencyKey()
+      idempotencyKey: undefined
     };
-    const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+    const fingerprint = JSON.stringify(payload);
+    const existingKey = state.rerunKeys.get(taskId);
+    const idempotencyKey = existingKey?.fingerprint === fingerprint ? existingKey.key : newIdempotencyKey();
+    state.rerunKeys.set(taskId, { fingerprint, key: idempotencyKey });
+    payload.idempotencyKey = idempotencyKey;
+    const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 30_000 });
+    state.rerunKeys.delete(taskId);
     formMessage.className = 'form-message';
-    formMessage.textContent = `重跑任务已提交，任务 ID：${data.task.id}${data.deduplicated ? '（幂等命中，未重复执行）' : ''}`;
+    const warningText = warningSummary(data.task.warnings);
+    formMessage.textContent = `重跑任务已提交，任务 ID：${data.task.id}${data.deduplicated ? '（幂等命中，未重复执行）' : ''}${warningText ? `。${warningText}` : ''}`;
     setRightView('task');
     await refreshTasks();
     await selectTask(data.task.id);
   } catch (error) {
     formMessage.className = 'form-message error-text';
-    formMessage.textContent = `重跑失败：${error.message}`;
+    formMessage.textContent = `重跑失败：${apiErrorText(error)}`;
   } finally {
     state.rerunInFlight.delete(taskId);
     if (button) button.disabled = false;
@@ -841,6 +935,8 @@ $('tab-task-detail').addEventListener('click', () => setRightView('task'));
 $('tab-session-history').addEventListener('click', () => setRightView('session-history'));
 $('refresh-sessions-button').addEventListener('click', () => loadSessions());
 $('load-models-button').addEventListener('click', () => loadModels());
+$('model-select').addEventListener('change', () => applyReasoningDefaultForModel({ clearUnsupported: true }));
+$('model-custom-input').addEventListener('change', () => applyReasoningDefaultForModel({ clearUnsupported: true }));
 $('search-sessions-button').addEventListener('click', () => loadSessions());
 $('session-search-input').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
@@ -908,6 +1004,7 @@ $('save-preset-button').addEventListener('click', async () => {
     sessionTitle: selectedVal === '__new__' ? $('session-title-input').value.trim() : '',
     model: $('model-custom-input').value.trim() || $('model-select').value,
     modelProvider: $('provider-input').value.trim(),
+    reasoningEffort: $('reasoning-effort-select').value,
     mode: $('delivery-mode-select').value,
     cwd: $('cwd-input').value.trim(),
     timeoutSec: Number($('timeout-input').value) || 900
@@ -983,15 +1080,17 @@ $('task-form').addEventListener('submit', async (event) => {
   formMessage.className = 'form-message';
   formMessage.textContent = '';
   $('run-button').disabled = true;
+  $('run-button').setAttribute('aria-busy', 'true');
   try {
     if (state.kind === 'command') {
       const payload = {
         target: $('target-select').value, kind: 'command', command: $('command-input').value,
         cwd: $('cwd-input').value.trim() || undefined,
-        timeoutSec: Number($('timeout-input').value) || undefined,
-        idempotencyKey: newIdempotencyKey()
+        timeoutSec: Number($('timeout-input').value) || undefined
       };
-      const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+      payload.idempotencyKey = formSubmissionKey(payload);
+      const data = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 30_000 });
+      state.pendingSubmission = null;
       formMessage.textContent = `命令已提交，任务 ID：${data.task.id}`;
       $('command-input').value = '';
       setRightView('task');
@@ -1002,10 +1101,16 @@ $('task-form').addEventListener('submit', async (event) => {
     const fileIds = (state.reusedFiles || []).map((f) => f.fileId).filter(Boolean);
     const selectedFiles = [...$('files-input').files];
     if (selectedFiles.length) {
-      const fd = new FormData();
-      for (const file of selectedFiles) fd.append('files', file, file.name);
-      const uploaded = await api('/api/files', { method: 'POST', body: fd });
-      for (const f of uploaded.files || []) fileIds.push(f.fileId);
+      const signature = selectedFiles.map((file) => `${file.name}:${file.size}:${file.lastModified}`).join('|');
+      let uploadedIds = state.pendingUploads?.signature === signature ? state.pendingUploads.fileIds : null;
+      if (!uploadedIds) {
+        const fd = new FormData();
+        for (const file of selectedFiles) fd.append('files', file, file.name);
+        const uploaded = await api('/api/files', { method: 'POST', body: fd, timeoutMs: 120_000 });
+        uploadedIds = (uploaded.files || []).map((file) => file.fileId).filter(Boolean);
+        state.pendingUploads = { signature, fileIds: uploadedIds };
+      }
+      fileIds.push(...uploadedIds);
     }
     const selectedVal = $('session-select').value;
     const sessionId = selectedVal && selectedVal !== '__new__' ? selectedVal : '';
@@ -1018,18 +1123,23 @@ $('task-form').addEventListener('submit', async (event) => {
       mode: $('delivery-mode-select').value,
       model: $('model-custom-input').value.trim() || $('model-select').value,
       modelProvider: $('provider-input').value.trim(),
+      reasoningEffort: $('reasoning-effort-select').value || undefined,
       files: fileIds,
       cwd: $('cwd-input').value.trim() || undefined,
       timeoutSec: Number($('timeout-input').value) || 900
     };
-    const data = await api('/api/harness/messages', { method: 'POST', body: JSON.stringify(body) });
+    body.idempotencyKey = formSubmissionKey(body);
+    const data = await api('/api/harness/messages', { method: 'POST', body: JSON.stringify(body), timeoutMs: 30_000 });
+    state.pendingSubmission = null;
+    state.pendingUploads = null;
     $('prompt-input').value = '';
     $('files-input').value = '';
     state.reusedFiles = [];
     renderFileSummary();
     if (data.taskId) {
       state.watchTaskId = data.taskId;
-      formMessage.textContent = `已提交（${data.mode === 'steer' ? '插队' : '排队'}），任务 ID：${data.taskId}。完成后会自动选中对应会话。`;
+      const warningText = warningSummary(data.task?.warnings);
+      formMessage.textContent = `已提交（${data.mode === 'steer' ? '插队' : '排队'}），任务 ID：${data.taskId}。完成后会自动选中对应会话。${warningText ? ` ${warningText}` : ''}`;
       setRightView('task');
       await refreshTasks();
       await selectTask(data.taskId);
@@ -1048,9 +1158,10 @@ $('task-form').addEventListener('submit', async (event) => {
     }
   } catch (error) {
     formMessage.className = 'form-message error-text';
-    formMessage.textContent = `提交失败：${error.message}`;
+    formMessage.textContent = `提交失败：${apiErrorText(error)}`;
   } finally {
     $('run-button').disabled = false;
+    $('run-button').removeAttribute('aria-busy');
   }
 });
 $('cancel-button').addEventListener('click', async () => {
