@@ -70,7 +70,7 @@ export class FileStore {
   }
 }
 export async function parseUploadRequest(req) {
-  const type = String(req.headers['content-type'] || '').toLowerCase();
+  const type = String(req.headers['content-type'] || '');
   const chunks = [];
   let size = 0;
   const maxTotal = 60 * 1024 * 1024;
@@ -80,8 +80,8 @@ export async function parseUploadRequest(req) {
     chunks.push(chunk);
   }
   const body = Buffer.concat(chunks);
-  if (type.startsWith('multipart/form-data')) {
-    const match = type.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+  if (type.toLowerCase().startsWith('multipart/form-data')) {
+    const match = type.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
     if (!match) throw Object.assign(new Error('Missing multipart boundary'), { statusCode: 400 });
     const boundary = Buffer.from('--' + (match[1] || match[2]).trim());
     const files = [];

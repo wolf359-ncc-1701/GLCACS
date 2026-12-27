@@ -9,12 +9,19 @@ $runtimeDir = Join-Path $RootDir 'runtime'
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 $env:MOD_URL = ([uri](Join-Path $RootDir 'src\server.js')).AbsoluteUri
 $env:DATA_DIR = Join-Path $RootDir 'data'
-$secretsRaw = node --input-type=module -e "const m = await import(process.env.MOD_URL); process.stdout.write(JSON.stringify(m.loadSecrets(process.env.DATA_DIR)))"
+$secretsRaw = node --input-type=module -e "const m = await import(process.env.MOD_URL); const ids=m.loadConfig().expectedDevices.map(d=>d.id); process.stdout.write(JSON.stringify(m.loadSecrets(process.env.DATA_DIR,process.env,ids)))"
+if ($LASTEXITCODE -ne 0) { throw 'Could not load local credentials.' }
 $secrets = $secretsRaw | ConvertFrom-Json
+$bridgeKey = $secrets.bridgeToken
+if ($secrets.deviceTokens -and @($secrets.deviceTokens.PSObject.Properties).Count -gt 0) {
+  $bridgeKey = $secrets.deviceTokens.'desktop-pl0iie1'
+  if (-not $bridgeKey) { throw 'Missing individual Windows credential.' }
+}
 
 $bridgeConfig = [ordered]@{
   serverUrl = 'ws://127.0.0.1:18787/ws/bridge'
-  token = $secrets.bridgeToken
+  token = $bridgeKey
+  projects = @{ glcacs = [IO.Path]::GetFullPath($RootDir) }
   deviceId = 'desktop-pl0iie1'
   name = 'Windows'
   aliases = @('windows', 'win', 'desktoppl0iie1', 'desktop-pl0iie1')

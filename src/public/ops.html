@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>GLCACS · 指挥台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/ops.css" />
+    <script type="module" src="/ops.js"></script>
+  </head>
+  <body>
+    <div class="chrome">
+      <header>
+        <div class="brand"><span class="crest">01</span><b>GLCACS</b><span>个人指挥台</span></div>
+        <div class="toprail" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="session" id="session" hidden>
+          <span id="role"></span><a href="/" id="legacy" data-admin>终端与会话 ↗</a>
+          <button id="refresh">刷新</button><button id="logout">退出</button>
+        </div>
+      </header>
+      <div id="login" hidden>
+        <form class="login stack" id="login-form">
+          <div class="stamp">ACCESS CONTROL　/　01</div>
+          <h1>连接指挥台</h1>
+          <label
+            >访问密钥<input type="password" required autocomplete="off" id="login-key" maxlength="256"
+          /></label>
+          <button class="primary">连接</button>
+          <small>支持管理员密钥和手机临时授权。请勿在聊天和截图中分享密钥。</small>
+          <div class="pairbox">
+            <button type="button" id="start-pair">手机配对</button>
+            <div id="pair" hidden>
+              <p>在已登录的管理端打开「访问管理」，输入下方数字码。</p>
+              <strong id="pair-code"></strong>
+              <small>3 分钟内有效。请保持此页打开，批准后自动连接。</small>
+              <button type="button" id="stop-pair">停止等待</button>
+            </div>
+          </div>
+        </form>
+      </div>
+      <div id="message" role="status" hidden></div>
+      <div class="frame" id="frame" hidden>
+        <aside>
+          <nav aria-label="指挥台导航">
+            <button data-page="home" aria-pressed="true"><b>01</b>指挥中心</button>
+            <button data-page="history"><b>02</b>运行记录</button>
+            <button data-page="hardware"><b>03</b>硬件监测</button>
+            <button data-page="memory" data-admin><b>04</b>记忆库</button>
+            <button data-page="rules" data-admin><b>05</b>自动化</button>
+            <button data-page="access" data-admin><b>06</b>访问管理</button>
+          </nav>
+          <div class="railbottom">
+            <div class="stamp">NODE LINK</div>
+            <strong id="count">–</strong><span id="lastseen"></span>
+          </div>
+        </aside>
+        <main>
+          <div class="headline">
+            <div>
+              <div class="stamp" id="eyebrow">MISSION CONTROL</div>
+              <h1 id="title">指挥中心</h1>
+            </div>
+            <button id="inbox" class="pill">通知</button>
+          </div>
+          <div id="paused" role="status" class="approval" hidden>
+            控制机已暂停派发。已启动的任务可能仍在执行，审批和超时继续计时。
+          </div>
+          <section id="notices-panel" class="panel" hidden>
+            <div class="row">
+              <h2>通知中心</h2>
+              <button id="notify">启用浏览器提醒</button>
+            </div>
+            <div id="notices"></div>
+          </section>
+          <section data-view="home">
+            <div id="nodes" aria-label="设备状态"></div>
+            <div id="attention" hidden></div>
+            <div class="split">
+              <form id="composer" class="panel stack">
+                <div class="row">
+                  <h2>新建委托</h2>
+                  <button type="button" class="pill" id="voice">语音输入</button>
+                </div>
+                <label
+                  >任务目标<textarea
+                    id="goal"
+                    maxlength="3000"
+                    rows="3"
+                    placeholder="例如，帮我做一次三端晨检"
+                  ></textarea>
+                </label>
+                <label
+                  >执行流程<select id="template">
+                    <option value="">从目标识别流程</option>
+                    <option value="briefing">三端晨检</option>
+                    <option value="hardware">硬件巡检</option>
+                    <option value="git" data-admin>Git 项目对照</option>
+                    <option value="verify" data-admin>跨端文件校验</option>
+                    <option value="handoff" data-admin>文件交接到收件箱</option>
+                    <option value="release" data-admin>三端交付与清单核验</option>
+                    <option value="collaborate">双智能体协作与复核</option>
+                  </select></label
+                >
+                <div id="routing" class="columns" hidden>
+                  <label>第一端<select id="source"></select></label
+                  ><label>第二端<select id="destination"></select></label>
+                  <label id="recipient-field" hidden>第三端 · 收件<select id="recipient"></select></label>
+                </div>
+                <label id="project-field" hidden
+                  >各端已登记的项目 ID<input id="project" maxlength="48" placeholder="例如 glcacs"
+                /></label>
+                <label id="file-field" hidden>交付文件 · 最多 50 MiB<input id="attachment" type="file" /></label>
+                <div id="bundle-fields" class="stack" hidden>
+                  <label>源文件<input id="source-file" type="file" /></label>
+                  <label>预览文件<input id="preview-file" type="file" /></label>
+                  <label>清单 · JSON<input id="manifest-file" type="file" accept=".json" /></label>
+                  <label
+                    >预期单位<select id="unit">
+                      <option>mm</option>
+                      <option>cm</option>
+                      <option>m</option>
+                      <option>in</option>
+                      <option value="unitless">无单位</option>
+                    </select></label
+                  >
+                  <details>
+                    <summary>如何生成交付清单</summary>
+                    <p>先在可信设备确认源文件、成品、预览和单位相符。项目目录下执行</p>
+                    <code>node scripts/bundle-manifest.mjs mm 源文件 成品 预览 manifest.json</code>
+                    <p>清单绑定文件摘要与声明的单位。请另行核实工程内容及尺寸。</p>
+                  </details>
+                </div>
+                <label id="context-field" hidden
+                  >随任务提供的记忆<select id="context">
+                    <option value="">不附加</option>
+                  </select></label
+                >
+                <small id="guidance">先预览设备与步骤。需要写入文件或调用智能体时，另行审批。</small>
+                <button class="primary" id="preview">预览执行计划</button>
+                <div id="plan" hidden></div>
+                <button type="button" class="primary" id="submit-job" hidden>确认派发</button>
+              </form>
+              <div class="panel stack side">
+                <div class="row">
+                  <h2>最近委托</h2>
+                  <button id="all-jobs">全部记录 →</button>
+                </div>
+                <div id="recent"></div>
+              </div>
+            </div>
+          </section>
+          <section data-view="history" hidden>
+            <div class="panel" data-admin>
+              <h2>运行统计</h2>
+              <div id="metrics"></div>
+            </div>
+            <div class="panel">
+              <h2>工作流</h2>
+              <div id="jobs"></div>
+              <button id="more-jobs" hidden>加载更多</button>
+            </div>
+          </section>
+          <section id="detail" class="panel" tabindex="-1" hidden></section>
+          <section data-view="hardware" hidden>
+            <div class="panel">
+              <div class="row">
+                <h2>节点遥测</h2>
+                <button id="sample">预览硬件巡检</button>
+              </div>
+              <p>显示最近一次采样。电池读数由节点本机获取，无法读取时显示为未检测。</p>
+              <div id="meters"></div>
+            </div>
+            <div class="panel">
+              <h2>外接传感器</h2>
+              <div id="sensors"></div>
+            </div>
+          </section>
+          <section data-view="memory" hidden>
+            <div class="split">
+              <form id="memory-form" class="panel stack">
+                <h2>记录一条事实</h2>
+                <label
+                  >范围<select id="space">
+                    <option value="project">项目</option>
+                    <option value="personal">个人</option>
+                    <option value="device">设备</option>
+                    <option value="experience">经验</option>
+                  </select></label
+                >
+                <label>标题<input id="note-title" maxlength="100" required /></label>
+                <label>内容<textarea id="note-text" maxlength="4000" rows="5" required></textarea></label>
+                <label>来源<input id="source-note" maxlength="160" placeholder="例如，设计规范 V2" /></label>
+                <small>只在明确选择后附加到智能体委托。请勿保存密钥或密码。</small>
+                <div class="row">
+                  <button class="primary" id="save-note">保存记忆</button><button type="reset">清空表单</button>
+                </div>
+              </form>
+              <div class="panel stack">
+                <label>检索记忆<input type="search" id="search" placeholder="标题、正文或来源" /></label>
+                <div id="notes"></div>
+              </div>
+            </div>
+          </section>
+
+          <section data-view="rules" hidden>
+            <div class="split">
+              <form class="panel stack" id="rule-form">
+                <h2>添加触发条件</h2>
+                <label
+                  >触发方式<select id="trigger">
+                    <option value="daily">每天一次</option>
+                    <option value="offline">设备离线</option>
+                    <option value="threshold">传感器超出阈值</option>
+                  </select></label
+                >
+                <label id="at-field">时间 · 控制机本地时间<input id="rule-at" type="time" value="08:00" /></label>
+                <div id="sensor-fields" hidden>
+                  <label>传感器 ID<input id="rule-sensor" /></label
+                  ><label>数值大于<input type="number" step="any" id="above" /></label>
+                </div>
+                <label
+                  >只读流程<select id="safe-template">
+                    <option value="briefing">三端晨检</option>
+                    <option value="hardware">硬件巡检</option>
+                  </select></label
+                >
+                <small>每日只补跑当天一次。事件从正常变为异常时触发，恢复前不重复提醒。</small>
+                <button class="primary" id="save-rule">保存并启用</button>
+              </form>
+              <div class="panel">
+                <h2>已启用规则</h2>
+                <div id="rules-list"></div>
+              </div>
+            </div>
+          </section>
+          <section data-view="access" hidden>
+            <form class="panel stack pairing" id="pair-form">
+              <h2>手机配对</h2>
+              <small
+                >在目标浏览器打开本页，选择「手机配对」。只输入自己正在操作的设备显示的数字码。批准后该浏览器可巡检和申请协作，不可审批或操作终端。</small
+              >
+              <div class="pair-line">
+                <label
+                  >手机数字码<input
+                    id="pair-input"
+                    inputmode="numeric"
+                    autocomplete="off"
+                    required
+                    pattern="[0-9 ]{10,12}"
+                    maxlength="12"
+                    placeholder="00000 00000"
+                /></label>
+                <label>名称<input id="pair-label" maxlength="48" value="我的手机" required /></label>
+                <label
+                  >有效小时<input id="pair-hours" type="number" min="1" max="168" value="24" required
+                /></label>
+                <button class="primary" id="approve-pair">批准配对</button>
+              </div>
+            </form>
+            <div class="split">
+              <form id="grant-form" class="panel stack">
+                <h2>签发临时授权</h2>
+                <label
+                  >用途<select id="grant-role">
+                    <option value="operator">手机智能体 · 提交、查看自己的工作流</option>
+                    <option value="sensor">传感器 · 仅上传指定设备读数</option>
+                  </select></label
+                >
+                <label>授权名称<input id="grant-label" maxlength="48" required placeholder="我的手机" /></label>
+                <label id="grant-sensor-field" hidden>传感器 ID<input id="grant-sensor" maxlength="48" /></label>
+                <label>时长（小时）<input id="hours" type="number" min="1" max="168" value="24" required /></label>
+                <small>手机可查看设备和遥测，发起巡检或申请协作。审批、终端、记忆与文件由管理员控制。</small>
+                <button class="primary" id="issue-grant">签发授权</button>
+                <div id="issued" hidden>
+                  <label
+                    >仅显示一次，请妥善保存<input type="password" readonly id="issued-token" autocomplete="off"
+                  /></label>
+                  <div class="actions">
+                    <button type="button" id="copy-key">复制密钥</button
+                    ><button type="button" id="forget-key">清除</button>
+                  </div>
+                </div>
+              </form>
+              <div class="panel">
+                <h2>授权记录</h2>
+                <div id="grants"></div>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="row">
+                <h2>设备与派发</h2>
+                <button class="danger" id="toggle-pause">暂停派发</button>
+              </div>
+              <p>暂停会拦住新委托、新终端任务和规则。已发出的操作需要在对应设备或会话中核对。</p>
+              <div id="bindings"></div>
+            </div>
+            <div class="panel">
+              <h2>操作审计</h2>
+              <div id="audit"></div>
+            </div>
+          </section>
+        </main>
+      </div>
+      <footer><span>GLCACS　/　V1.0</span><i></i><span id="link">LOCAL CONTROL</span></footer>
+    </div>
+  </body>
+</html>

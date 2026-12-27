@@ -1,17 +1,19 @@
 {
   "name": "glcacs",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "GLCACS control plane and cross-platform agent bridges",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node src/server.js",
     "bridge": "node bridge/bridge.mjs",
     "pair:dsh": "node bridge/dsh-pair.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:ops": "node scripts/verify-ops.mjs",
+    "check:v1": "npm test && npm run test:ops"
   },
   "dependencies": {
     "lucide": "^0.468.0",

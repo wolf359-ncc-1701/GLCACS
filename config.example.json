@@ -11,6 +11,9 @@
   "circuitCooldownMs": 30000,
   "webhookAllowedHosts": [],
   "webhookTimeoutMs": 5000,
+  "opsWebhookUrl": "",
+  "modelPricing": {},
+  "costUnit": "",
   "expectedDevices": [
     {
       "id": "desktop-pl0iie1",

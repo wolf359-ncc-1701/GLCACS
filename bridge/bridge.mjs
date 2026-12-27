@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { DshClient } from './dsh-client.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { DshHarness } from './dsh-harness.mjs';
+import { offeredCapabilities, runCapability } from './capabilities.mjs';
 import { CodexAppPipe, formatAppTurn } from './codex-app-pipe.mjs';
 import { readCcSwitchOpenCodeUsage } from './opencode-usage.mjs';
 
@@ -88,6 +89,33 @@ function resolveTaskReasoningEffort(model, value) {
   if (/^ccs-hfut\/glm-5\.3(?:-flash)?$/i.test(String(model || ''))) return 'high';
   if (/^ccs-opencode\/glm-5\.3(?:-fast)?$/i.test(String(model || ''))) return 'max';
   return '';
+}
+
+function measuredUsage(usage) {
+  const inputTokens=usage?.input_tokens ?? usage?.inputTokens;
+  const outputTokens=usage?.output_tokens ?? usage?.outputTokens;
+  const cachedInputTokens=usage?.cached_input_tokens ?? usage?.cachedInputTokens ?? 0;
+  if (![inputTokens,outputTokens,cachedInputTokens].every(n=>Number.isSafeInteger(n) && n>=0) ||
+      cachedInputTokens>inputTokens) return undefined;
+  return {inputTokens,cachedInputTokens,outputTokens};
+}
+
+// Match a receipt first. A single new item on a running turn also covers
+// clients which merge a steer into the existing turn and omit user items.
+function correlateAppTurn(turns, priorTurns, priorItems, receiptId, prompt) {
+  const fresh = turn => (turn.items || []).filter(i => i.id && !priorItems.has(i.id));
+  const candidates = turns.filter(t => t.id && (!priorTurns.has(t.id) || fresh(t).length));
+  if (receiptId) return {turn:candidates.find(t=>t.id===receiptId),via:'receipt'};
+  const normalize = s => String(s || '').replace(/\r\n/g,'\n').trim();
+  const inputs = turn => fresh(turn).filter(i=>['userMessage','user_message'].includes(i.type));
+  const matches = candidates.filter(t=>inputs(t).some(i=>{
+    const text = i.text || (typeof i.content==='string' ? i.content :
+      Array.isArray(i.content) ? i.content.map(c=>c?.text || '').join('') : '');
+    return normalize(text) && normalize(text)===normalize(prompt);
+  }));
+  if (matches.length===1 && inputs(matches[0]).length===1) return {turn:matches[0],via:'user_message'};
+  if (candidates.length===1 && inputs(candidates[0]).length===0) return {turn:candidates[0],via:'unique_delta'};
+  return {ambiguous:candidates.length>0};
 }
 
 function partialFromAppTurn(turn, existingItemIds = new Set()) {
@@ -347,7 +375,7 @@ export class BridgeAgent {
     this.outbox.set(outboxId, entry);
     try {
       this.ensureRuntimeDir();
-      fs.appendFileSync(this.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      fs.appendFileSync(this.outboxFile, `${JSON.stringify(entry)}\n`, { mode: 0o600, flush:true });
       try { fs.chmodSync(this.outboxFile, 0o600); } catch {}
     } catch {}
     return this.sendRaw(entry.message);
@@ -465,10 +493,6 @@ export class BridgeAgent {
         this.flushOutbox();
         continue;
       }
-      if (task.status === 'queued' || (task.status === 'recovering' && task.recoveryFrom === 'queued')) {
-        this.enqueue(task);
-        continue;
-      }
       if (task.status === 'waiting_human' || (task.status === 'recovering' && task.recoveryFrom === 'waiting_human')) {
         this.send({
           type: 'task.state',
@@ -502,6 +526,7 @@ export class BridgeAgent {
       opened = true;
       ws.send(JSON.stringify({
         type: 'hello',
+        ...offeredCapabilities(this.config),
         token: this.config.token,
         deviceId: this.config.deviceId,
         name: this.config.name || this.config.deviceId,
@@ -723,84 +748,39 @@ export class BridgeAgent {
     const profile = this.profiles[profileName];
     if (!profile) throw new Error(`Unknown agent profile "${profileName}" on ${this.config.deviceId}`);
     if (profile.type === 'dsh') {
-      const client = this.getDshClient(profileName, profile);
-      if ((task.files && task.files.length) || task.model || task.modelProvider) {
-        const harness = this.getDshHarness(profileName, profile);
-        const result = await harness.handle('messages.send', {
-          sessionId: task.sessionId || '',
-          text: task.prompt,
-          mode: task.mode || 'queue',
-          files: task.files || [],
-          model: task.model || '',
-          modelProvider: task.modelProvider || '',
-          reasoningEffort: task.reasoningEffort || '',
-          waitSec: Math.min(3600, task.timeoutSec || 900),
-          signal: record.controller.signal,
-          onActivity: (source) => this.markActivity(record, source)
-        });
-        if (result.stopReason === 'input-required' || result.finalAnswerMeta?.reason === 'input_required') {
-          this.send({
-            type: 'task.state',
-            id: task.id,
-            status: 'waiting_human',
-            reason: result.reason || 'input-required',
-            meta: { externalSessionId: result.sessionId }
-          });
-          return;
-        }
-        const harnessTimedOut = result.timedOut || record.termination === 'timeout';
-        this.send({
-          type: 'task.result',
-          id: task.id,
-          status: harnessTimedOut ? 'timeout' : record.termination ? 'cancelled' : 'succeeded',
-          exitCode: harnessTimedOut ? null : record.termination ? null : 0,
-          error: harnessTimedOut ? `DSH task exceeded ${task.timeoutSec || 900}s idle timeout` : record.termination ? 'Cancelled by user' : null,
-          summary: result.text || result.sessionId,
-          events: Array.isArray(result.events) ? result.events.slice(0, 1000) : [],
-          finalAnswer: (harnessTimedOut || !record.termination) ? (result.finalAnswer || '').trim() : '',
-          finalAnswerSource: (harnessTimedOut || !record.termination) && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
-          finalAnswerMeta: (harnessTimedOut || !record.termination) && result.finalAnswer
-            ? (result.finalAnswerMeta || null)
-            : { reason: record.termination ? 'cancelled' : (result.finalAnswerMeta?.reason || 'extraction_unavailable') },
-          meta: { externalSessionId: result.sessionId, mode: result.mode }
-        });
-        return;
-      }
-      const result = await client.runPrompt({
-        prompt: task.prompt,
-        sessionId: task.sessionId || '',
-        cwd: profile.cwd || '',
-        timeoutSec: task.timeoutSec || 900,
-        signal: record.controller.signal,
-        onOutput: (data) => this.send({ type: 'task.output', id: task.id, data }),
-        onActivity: (source) => this.markActivity(record, source)
+      const harness = this.getDshHarness(profileName,profile);
+      const result = await harness.handle('messages.send',{
+        sessionId:task.sessionId || '',text:task.prompt,mode:task.mode || 'queue',files:task.files || [],
+        model:task.model,modelProvider:task.modelProvider,reasoningEffort:task.reasoningEffort,
+        cwd:task.cwd || profile.cwd,agentPreset:task.agentPreset,waitSec:task.timeoutSec || 900,
+        signal:record.controller.signal,requestId:task.attemptId,
+        onAccepted:receipt=>{
+          record.threadId=receipt.sessionId;
+          record.dsh=true;
+          for(const other of this.active.values()){
+            if(other!==record && other.dsh && other.threadId===record.threadId) {
+              record.overlap=true;
+              other.overlap=true;
+            }
+          }
+          this.send({type:'task.meta',id:task.id,meta:{...receipt, externalSessionId:receipt.sessionId}});
+          this.persistActiveRuns();
+        },
+        ambiguous:()=>record.overlap,
+        onState:(status,reason)=>this.send({type:'task.state',id:task.id,status,reason,sessionId:record.threadId}),
+        onActivity:source=>this.markActivity(record,source)
       });
-      if (result.status === 'waiting_human' || result.finalAnswerMeta?.reason === 'input_required') {
-        this.send({
-          type: 'task.state',
-          id: task.id,
-          status: 'waiting_human',
-          reason: result.finalAnswerMeta?.reason || 'input-required',
-          meta: result.meta || (result.sessionId ? { externalSessionId: result.sessionId } : null)
-        });
+      if (result.ambiguous && !record.termination) {
+        this.send({type:'task.state',id:task.id,status:'unknown',reason:'dsh_turn_unconfirmed',sessionId:result.sessionId});
         return;
       }
-      const resultStatus = record.termination === 'timeout' ? 'timeout' : record.termination || result.status;
-      const allowPartial = resultStatus === 'succeeded' || result.finalAnswerMeta?.partial === true;
-      this.send({
-        type: 'task.result',
-        id: task.id,
-        status: resultStatus,
-        exitCode: result.exitCode ?? (resultStatus === 'succeeded' ? 0 : null),
-        summary: result.summary || '',
-        events: Array.isArray(result.events) ? result.events.slice(0, 1000) : [],
-        error: record.termination === 'timeout' ? `DSH task exceeded ${task.timeoutSec || 900}s idle timeout` : record.termination ? 'Cancelled by user' : (result.error || null),
-        finalAnswer: allowPartial ? (result.finalAnswer || '').trim() : '',
-        finalAnswerSource: allowPartial && result.finalAnswer ? (result.finalAnswerSource || 'none') : 'none',
-        finalAnswerMeta: allowPartial && result.finalAnswer
-          ? (result.finalAnswerMeta || null)
-          : { ...(result.finalAnswerMeta || {}), reason: record.termination ? 'cancelled' : result.finalAnswerMeta?.reason || `task_${resultStatus}` },
-        meta: result.meta || (result.sessionId ? { externalSessionId: result.sessionId } : null)
+      const timedOut=result.timedOut || record.termination==='timeout';
+      const status=timedOut?'timeout':record.termination || result.cancelled?'cancelled':'succeeded';
+      this.send({type:'task.result',id:task.id,status,exitCode:status==='succeeded'?0:null,
+        error:timedOut?'DSH idle timeout':status==='cancelled'?'Cancelled':null,
+        summary:result.text || '', events:result.events || [],
+        finalAnswer:status==='cancelled'?'':result.finalAnswer, finalAnswerSource:result.finalAnswerSource,
+        finalAnswerMeta:result.finalAnswerMeta, meta:{externalSessionId:result.sessionId,mode:result.mode}
       });
       return;
     }
@@ -869,17 +849,27 @@ export class BridgeAgent {
     return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
   }
 
-  async fetchTaskFileBuffer(file) {
-    if (file.fileId && this.fileBufferCache.has(file.fileId)) return this.fileBufferCache.get(file.fileId);
+  async fetchTaskFileBuffer(file, { cache = true } = {}) {
+    if (cache && file.fileId && this.fileBufferCache.has(file.fileId)) return this.fileBufferCache.get(file.fileId);
     const id = file.fileId || '';
     if (!/^[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid file reference: ${id}`);
     const res = await fetch(`${this.httpOrigin()}/api/bridge-files/${id}`, {
-      headers: { Authorization: `Bearer ${this.config.token}` }
+      headers: { Authorization: `Bearer ${this.config.token}` },
+      redirect:'error', signal:AbortSignal.timeout(cache?120000:28000)
     });
     if (!res.ok) throw new Error(`Failed to download attachment ${file.name || id}: HTTP ${res.status}`);
+    const length=Number(res.headers.get('content-length'));
+    if (length>50*1024*1024) { await res.body?.cancel(); throw new Error('Attachment too large'); }
     const buf = Buffer.from(await res.arrayBuffer());
-    if (this.fileBufferCache.size >= 20) this.fileBufferCache.delete(this.fileBufferCache.keys().next().value);
-    this.fileBufferCache.set(id, buf);
+    if (cache) {
+      let total=[...this.fileBufferCache.values()].reduce((n,v)=>n+v.length,buf.length);
+      while(this.fileBufferCache.size && (this.fileBufferCache.size>=20 || total>64*1024*1024)) {
+        const oldest=this.fileBufferCache.keys().next().value;
+        total-=this.fileBufferCache.get(oldest).length;
+        this.fileBufferCache.delete(oldest);
+      }
+      this.fileBufferCache.set(id,buf);
+    }
     return buf;
   }
 
@@ -1024,6 +1014,7 @@ export class BridgeAgent {
           externalSessionId: state.threadId || resumeId || undefined,
           model: state.modelUsed || undefined,
           modelProvider: providerUsed || undefined,
+          usage: state.usage,
           attachments: localFiles.map((f) => ({ name: f.name, size: f.size })),
           performance
         }
@@ -1090,6 +1081,8 @@ export class BridgeAgent {
     const existingItemIds = new Set();
     let sessionId = resumeId || '';
     let targetTurn = null;
+    let receiptId = '';
+    let correlation = '';
     let status = 'succeeded';
     let error = null;
     const sendDone = (st, errText, summary = '', events = [], finalAnswer = '', finalAnswerSource = 'none', finalAnswerMeta = null) => {
@@ -1112,7 +1105,9 @@ export class BridgeAgent {
         finalAnswer,
         finalAnswerSource: finalAnswer ? finalAnswerSource : 'none',
         finalAnswerMeta: finalAnswer ? finalAnswerMeta : { ...(finalAnswerMeta || {}), reason: st === 'succeeded' ? 'extraction_unavailable' : `task_${st}` },
-        meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe', turnId: targetTurn?.id || undefined, performance }
+        meta: { externalSessionId: sessionId || undefined, model: modelUsed || undefined, via: 'codex-app-pipe',
+          turnId: targetTurn?.id || undefined, mergedTurn:existingIds.has(targetTurn?.id), correlation,
+          usage:measuredUsage(targetTurn?.usage), performance }
       });
     };
     try {
@@ -1125,11 +1120,12 @@ export class BridgeAgent {
         record.threadId = sessionId;
         this.send({ type: 'task.meta', id: task.id, meta: { externalSessionId: sessionId } });
         this.send({ type: 'task.accepted', id: task.id });
-        await pipe.callTool('send_message_to_thread', {
+        const receipt = await pipe.callTool('send_message_to_thread', {
           threadId: sessionId, prompt,
           ...(modelUsed ? { model: modelUsed } : {}),
           ...(validThinking ? { thinking: validThinking } : {})
         }, 60_000);
+        receiptId = receipt?.turnId || receipt?.turn_id || receipt?.turn?.id || '';
       } else {
         this.send({ type: 'task.accepted', id: task.id });
         const createArgs = {
@@ -1140,6 +1136,7 @@ export class BridgeAgent {
           ...(validThinking ? { thinking: validThinking } : {})
         };
         const created = await pipe.callTool('create_thread', createArgs, 120_000);
+        receiptId = created?.turnId || created?.turn?.id || '';
         sessionId = created?.threadId || created?.id || created?.thread?.id || '';
         const clientThreadId = created?.clientThreadId || (!sessionId && typeof created === 'string' ? created : '');
         if (!sessionId && clientThreadId) {
@@ -1167,12 +1164,15 @@ export class BridgeAgent {
           threadId: sessionId, includeTurns: true, includeOutputs: true, turnLimit: 6, itemLimit: 100, maxOutputCharsPerItem: 15_000
         }, 30_000);
         const turns = rt.turns || [];
-        if (!trackedTurnId) {
-          const found = turns.find((t) => (t.items || []).some((it) => it.id && !existingItemIds.has(it.id)))
-            || (!resumeId ? turns[0] : turns.find((t) => !existingIds.has(t.id)));
-          if (found) { trackedTurnId = found.id; targetTurn = found; }
-        } else {
-          targetTurn = turns.find((t) => t.id === trackedTurnId) || targetTurn;
+        const match = correlateAppTurn(turns,existingIds,existingItemIds,receiptId,prompt);
+        if (match.ambiguous || (trackedTurnId && match.turn && trackedTurnId!==match.turn.id)) {
+          this.send({type:'task.state',id:task.id,status:'unknown',reason:'ambiguous_app_turn',sessionId});
+          return;
+        }
+        if (match.turn) {
+          trackedTurnId = match.turn.id;
+          targetTurn = match.turn;
+          correlation = match.via;
         }
         if (targetTurn) {
           turnTiming.mark('firstEvent');
@@ -1319,7 +1319,10 @@ export class BridgeAgent {
       }
       return;
     }
-    if (t === 'turn.completed') return;
+    if (t === 'turn.completed') {
+      state.usage = measuredUsage(obj.usage || obj.msg?.usage);
+      return;
+    }
     if (t === 'turn.failed' || t === 'error') {
       const msg = obj.error?.message || obj.message || JSON.stringify(obj).slice(0, 2000);
       this.send({ type: 'task.output', id: taskId, data: `[Codex 错误] ${msg}\n` });
@@ -1414,6 +1417,7 @@ export class BridgeAgent {
     try {
       const action = String(msg.action || '');
       const payload = msg.payload || {};
+      if (action === 'capability.run') return reply(true, await runCapability(this, payload));
       if (action === 'usage.read') {
         const provider = String(payload.provider || 'opencode-go');
         if (provider !== 'opencode-go') throw new Error(`Unsupported usage provider: ${provider}`);

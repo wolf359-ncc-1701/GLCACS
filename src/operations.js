@@ -1,0 +1,296 @@
+import { Ledger, requireValue, id, sensorName, hash } from './ledger.js';
+import { dailyDue } from './schedule.js';
+import { Pairing } from './pairing.js';
+import { postWebhook } from './webhook.js';
+import { Workflows } from './workflows.js';
+import { buildPlan } from './plans.js';
+
+const prefix = '/api/v1/ops';
+export class Operations {
+  constructor(deps) {
+    this.ctx = deps;
+    this.ledger = new Ledger(deps.dataDir);
+    this.startedAt = Date.now();
+    this.pairing = new Pairing();
+    this.config = deps.config || {};
+    this.paused = this.ledger.get('control', 'dispatch')?.paused === true;
+    this.flows = new Workflows(this.ledger, {
+      ...deps,
+      paused: () => this.paused,
+      notify: (notice) => this.deliver(notice),
+    });
+    for (const n of this.ledger.list('notice')) {
+      if (n.delivery?.status === 'sending')
+        this.ledger.save('notice', {
+          ...n,
+          delivery: { ...n.delivery, status: 'failed', code: 'receipt_unknown' },
+        });
+      if (n.delivery?.status === 'pending') this.deliver(n);
+    }
+    this.timer = setInterval(() => this.triggers(), 15000);
+    this.timer.unref();
+  }
+
+  close() {
+    this.stopped = true;
+    clearInterval(this.timer);
+    this.flows.close();
+    this.ledger.close();
+  }
+
+  setPause(paused) {
+    requireValue(typeof paused === 'boolean', 'invalid_paused');
+    this.ledger.transaction(() => {
+      this.ledger.save('control', { id: 'dispatch', paused });
+      this.ledger.audit('admin', paused ? 'dispatch.paused' : 'dispatch.resumed', 'control');
+    });
+    this.paused = paused;
+    if (!paused) {
+      this.ctx.resume();
+      this.flows.tick();
+    }
+    return { paused };
+  }
+
+  rememberDevice(bridge) {
+    if (this.stopped) return;
+    this.ledger.save('seen', { id: bridge.info.deviceId, lastSeen: new Date(bridge.lastSeen).toISOString() });
+  }
+
+  revoked(deviceId, token) {
+    return typeof token === 'string' && !!this.ledger.get('revoked', hash(JSON.stringify([deviceId, token])));
+  }
+
+  revoke(deviceId) {
+    const token = this.ctx.deviceCredential(deviceId);
+    requireValue(typeof token === 'string' && token, 'device_not_individual', 409);
+    const digest = hash(JSON.stringify([deviceId, token]));
+    this.ledger.transaction(() => {
+      this.ledger.save('revoked', { id: digest, deviceId, at: Date.now() });
+      this.ledger.audit('admin', 'device.revoked', deviceId);
+    });
+    this.ctx.detach(deviceId);
+    return { deviceId, revoked: true };
+  }
+
+  async deliver(notice) {
+    const url = this.config.opsWebhookUrl;
+    if (!url || this.stopped) return;
+    const db = this.ledger;
+    const attempts = (notice.delivery?.attempts || 0) + 1;
+    const update = (status, code) => {
+      if (this.stopped) return;
+      const row = db.get('notice', notice.id);
+      if (!row) return;
+      db.save('notice', { ...row, delivery: { status, code, at: Date.now(), attempts } });
+      db.audit('system', 'notice.' + status, notice.id);
+    };
+    update('sending');
+    try {
+      // No conversation, task contents, grants, webhook URLs or device secrets leave the service.
+      await postWebhook(
+        url,
+        {
+          event: 'workflow.notice',
+          noticeId: notice.id,
+          workflowId: notice.workflowId,
+          status: notice.status,
+          at: notice.at,
+        },
+        {
+          allowedHosts: this.config.webhookAllowedHosts || [],
+          timeoutMs: this.config.webhookTimeoutMs || 5000,
+        }
+      );
+    } catch (error) {
+      update('failed', error.code || 'webhook_failed');
+      return;
+    }
+    update('delivered');
+  }
+
+  triggers(now = Date.now()) {
+    this.pairing.expire(now);
+    if (this.paused || this.stopped) return;
+    const db = this.ledger;
+    for (const rule of db.list('rule')) {
+      let marker;
+      if (rule.trigger === 'daily') {
+        marker = dailyDue(rule, now);
+        if (marker === null) continue;
+      } else {
+        if (rule.trigger === 'offline' && now - this.startedAt < 60000) continue;
+        const sample = rule.trigger === 'threshold' && db.readings(now).find((s) => s.id === rule.sensorId);
+        if (rule.trigger === 'threshold' && (!sample || sample.stale)) continue;
+        const alarming =
+          rule.trigger === 'offline'
+            ? this.ctx.devicesView().devices.some((d) => !d.online)
+            : !!sample && !sample.stale && sample.value > rule.above;
+        if (!alarming) {
+          if (rule.alarming) db.save('rule', { ...rule, alarming: false });
+          continue;
+        }
+        if (rule.alarming) continue;
+        marker = sample?.sampledAt || now;
+      }
+      try {
+        const { job } = this.flows.create(
+          { template: rule.template, idempotencyKey: 'rule-' + rule.id + '-' + marker },
+          { role: 'admin', id: 'admin' }
+        );
+        db.save('rule', { ...rule, lastFired: marker, alarming: true, lastJob: job.id, error: null });
+      } catch (error) {
+        db.save('rule', { ...rule, error: error.code || 'trigger_failed' });
+      }
+    }
+  }
+
+  snapshot(user) {
+    const db = this.ledger;
+    const admin = user.role === 'admin';
+    const { devices, onlineCount } = this.ctx.devicesView();
+    const attention = this.ctx.attention();
+    return {
+      version: '1.0.0',
+      role: user.role,
+      paused: this.paused,
+      onlineCount,
+      devices,
+      sampledAt: Date.now(),
+      attention: admin ? attention : { count: attention.length },
+      sensors: db.readings(),
+      telemetry: db.list('telemetry').map((m) => ({ ...m, stale: Date.now() - Date.parse(m.sampledAt) > 300000 })),
+      workflows: this.flows.list(user),
+      notices: db
+        .list('notice')
+        .filter((n) => admin || n.owner === user.id)
+        .slice(0, 50),
+      ...(admin
+        ? {
+            metrics: this.flows.metrics(),
+            costUnit: this.config.costUnit || '',
+            grants: db.list('grant').map(({ digest, ...grant }) => grant),
+            memory: db.list('memory', 100),
+            rules: db.list('rule'),
+            audit: db.recentAudit(),
+          }
+        : {}),
+    };
+  }
+
+  rule(data) {
+    const { trigger, template, at, sensorId, above } = data;
+    requireValue(['briefing', 'hardware'].includes(template), 'rule_not_readonly');
+    const rule = { id: id(), trigger, template, createdAt: Date.now() };
+    if (trigger === 'daily') {
+      requireValue(typeof at === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(at), 'invalid_time');
+      rule.at = at;
+    } else if (trigger === 'threshold') {
+      requireValue(sensorName(sensorId) && Number.isFinite(above), 'invalid_threshold');
+      Object.assign(rule, { sensorId, above });
+    } else requireValue(trigger === 'offline', 'invalid_trigger');
+    return this.ledger.register('rule', rule);
+  }
+
+  async handle(req, res, url) {
+    const { bearerFrom, isAdmin, requireAuth, sendJson, readJsonBody, isReadToken } = this.ctx;
+    const token = bearerFrom(req);
+    const db = this.ledger;
+    if (req.method === 'POST' && url.pathname === prefix + '/pair/start') {
+      await readJsonBody(req, 512);
+      return sendJson(res, 201, this.pairing.start(req.socket.remoteAddress));
+    }
+    if (req.method === 'POST' && url.pathname === prefix + '/pair/claim') {
+      const input = await readJsonBody(req, 512);
+      const data = this.pairing.claim(input?.claim, db);
+      return sendJson(res, data.status === 'pending' ? 202 : 200, data);
+    }
+    const user = isAdmin(token) ? { role: 'admin', id: 'admin' } : db.principal(token);
+    if (!user) {
+      requireValue(!isReadToken(token), 'insufficient_scope', 403);
+      requireAuth(req, res);
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === prefix + '/pair/approve') {
+      requireValue(user.role === 'admin', 'insufficient_scope', 403);
+      const data = await readJsonBody(req, 1024);
+      requireValue(data && typeof data === 'object', 'object_required');
+      return sendJson(res, 200, this.pairing.approve(data, db));
+    }
+    const match = url.pathname.slice(prefix.length).match(/^\/?([a-z]*)(?:\/([0-9a-f]{32})(?:\/([a-z]+))?)?$/);
+    requireValue(match, 'not_found', 404);
+    const [, section, key, action] = match;
+    const method = req.method;
+    const get = method === 'GET';
+    const post = method === 'POST';
+    const reply = (value, status = 200) => sendJson(res, status, value);
+    const admin = user.role === 'admin';
+    const body = post || method === 'PUT' ? await readJsonBody(req, 64000) : {};
+    requireValue(body && typeof body === 'object' && !Array.isArray(body), 'object_required');
+    if (section === 'sensors' && post && !key) {
+      requireValue(admin || (user.role === 'sensor' && user.sensorId === body.id), 'insufficient_scope', 403);
+      const result = db.ingest(body, user.id);
+      if (!result.duplicate) this.triggers();
+      return reply(result);
+    }
+    requireValue(admin || user.role === 'operator', 'insufficient_scope', 403);
+    if (!section && !key && get) return reply(this.snapshot(user));
+    if (section === 'plans' && !key && post) return reply(buildPlan(body, user, db, this.ctx));
+    if (section === 'workflows') {
+      if (get && !action) {
+        if (key) return reply(this.flows.get(key, user));
+        const offset = Number(url.searchParams.get('offset') || '0');
+        const limit = Number(url.searchParams.get('limit') || '80');
+        requireValue(
+          Number.isSafeInteger(offset) && offset >= 0 && Number.isInteger(limit) && limit >= 1 && limit <= 100,
+          'invalid_page'
+        );
+        const items = this.flows.list(user, offset, limit + 1);
+        return reply({ items: items.slice(0, limit), offset, limit, hasMore: items.length > limit });
+      }
+      if (post && !key) {
+        const { job, duplicate } = this.flows.create(body, user);
+        return reply(job, duplicate ? 200 : 201);
+      }
+      if (post && key && action) return reply(this.flows.decide(key, action, body, user));
+    }
+    if (section === 'notices' && key && action === 'read' && post) {
+      const n = db.get('notice', key);
+      requireValue(n && (admin || n.owner === user.id), 'not_found', 404);
+      return reply(db.save('notice', { ...n, read: true }));
+    }
+    requireValue(admin, 'insufficient_scope', 403);
+    if (section === 'notices' && key && action === 'retry' && post) {
+      const n = db.get('notice', key);
+      requireValue(this.config.opsWebhookUrl && n?.delivery?.status === 'failed', 'not_retryable', 409);
+      db.audit(user.id, 'notice.retry_requested', key);
+      this.deliver(n);
+      return reply({ id: key, requested: true });
+    }
+    requireValue(!action, 'not_found', 404);
+    if (section === 'metrics' && !key && get) return reply(this.flows.metrics());
+    if (section === 'control' && post && !key) return reply(this.setPause(body.paused));
+    if (section === 'revoke' && post && !key) return reply(this.revoke(body.deviceId));
+    if (section === 'memory') {
+      const q = (url.searchParams.get('q') || '').slice(0, 200).toLowerCase();
+      if (!key && get)
+        return reply({
+          items: db
+            .list('memory')
+            .filter((m) => [m.title, m.text, m.source, m.space].join(' ').toLowerCase().includes(q)),
+        });
+      if (!key && post) return reply(db.remember(body), 201);
+      if (key && method === 'PUT') return reply(db.remember(body, key));
+      if (key && method === 'DELETE')
+        return reply(db.forget('memory', key, Number(url.searchParams.get('revision'))));
+    }
+    if (!key && section === 'grants' && post) return reply(db.issue(body), 201);
+    if (!key && section === 'rules' && post) return reply(this.rule(body), 201);
+    if (key && method === 'DELETE' && ['grants', 'rules'].includes(section)) {
+      const removed = db.forget(section.slice(0, -1), key);
+      if (section === 'grants') this.flows.revokeOwner(key);
+      return reply(removed);
+    }
+    requireValue(false, 'not_found', 404);
+  }
+}

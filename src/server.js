@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { FileStore } from './files.js';
+import { Operations } from './operations.js';
 import { HarnessService } from './harness.js';
 import { PresetStore } from './presets.js';
 import {
@@ -38,7 +39,9 @@ const MIME = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml'
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
 };
 
 export function safeEqual(a, b) {
@@ -51,26 +54,57 @@ export function safeEqual(a, b) {
 function atomicWrite(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const temp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, content);
+  fs.writeFileSync(temp, content, { mode: 0o600, flush: true });
   fs.renameSync(temp, filePath);
 }
 
-export function loadSecrets(dataDir, env = process.env) {
+function readSettings(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
+  try {
+    const data = JSON.parse(text.replace(/^\uFEFF/, ''));
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch {}
+  throw new Error('Invalid configuration in ' + path.basename(file) + '. Original file preserved.');
+}
+
+function validateDeviceKeys(secrets) {
+  const map = secrets.deviceTokens === undefined ? {} : secrets.deviceTokens;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid deviceTokens map');
+  const reserved = new Set(['consoleToken','apiToken','devicesToken','bridgeToken','runsToken','usageToken'].map(k => secrets[k]));
+  for (const [id, value] of Object.entries(map)) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(id) || typeof value !== 'string' || !value.trim() || reserved.has(value))
+      throw new Error('Each device must have a unique, non-empty credential.');
+    reserved.add(value);
+  }
+}
+
+export function loadSecrets(dataDir, env = process.env, expectedIds = []) {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'secrets.json');
-  let stored = {};
-  try {
-    stored = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {}
+  const fresh = !fs.existsSync(file) && !env.GLCACS_BRIDGE_TOKEN;
+  const stored = readSettings(file);
+  if (fresh && expectedIds.length) {
+    stored.deviceTokens = Object.fromEntries(expectedIds.map(id => [id,crypto.randomBytes(32).toString('base64url')]));
+  }
   const secrets = {
+    deviceTokens: stored.deviceTokens === undefined ? {} : stored.deviceTokens,
+    devicesToken: env.GLCACS_DEVICES_TOKEN || stored.devicesToken || crypto.randomBytes(32).toString('base64url'),
     bridgeToken: env.GLCACS_BRIDGE_TOKEN || stored.bridgeToken || crypto.randomBytes(32).toString('base64url'),
     consoleToken: env.GLCACS_CONSOLE_TOKEN || stored.consoleToken || crypto.randomBytes(32).toString('base64url'),
     apiToken: env.GLCACS_API_TOKEN || stored.apiToken || crypto.randomBytes(32).toString('base64url'),
     runsToken: env.GLCACS_RUNS_TOKEN || stored.runsToken || crypto.randomBytes(32).toString('base64url'),
     usageToken: env.GLCACS_USAGE_TOKEN || stored.usageToken || crypto.randomBytes(32).toString('base64url')
   };
-  if (!env.GLCACS_BRIDGE_TOKEN || !env.GLCACS_CONSOLE_TOKEN || !env.GLCACS_API_TOKEN || !env.GLCACS_RUNS_TOKEN || !env.GLCACS_USAGE_TOKEN) {
-    atomicWrite(file, JSON.stringify({ ...stored, ...secrets }, null, 2));
+  validateDeviceKeys(secrets);
+  // Environment overrides stay in memory. Persist only newly generated keys.
+  const additions = Object.fromEntries(Object.entries(secrets).filter(([key]) => {
+    const envKey = 'GLCACS_' + key.replace(/Token$/, '_TOKEN').toUpperCase();
+    return key !== 'deviceTokens' && !stored[key] && !env[envKey];
+  }));
+  if (Object.keys(additions).length || (fresh && expectedIds.length)) {
+    atomicWrite(file, JSON.stringify({ ...stored, ...additions }, null, 2));
     try { fs.chmodSync(file, 0o600); } catch {}
   }
   return secrets;
@@ -79,8 +113,7 @@ export function loadSecrets(dataDir, env = process.env) {
 export function loadConfig(rootDir = ROOT_DIR) {
   const configPath = process.env.GLCACS_CONFIG || path.join(rootDir, 'config.json');
   const defaults = JSON.parse(fs.readFileSync(path.join(rootDir, 'config.example.json'), 'utf8'));
-  let userConfig = {};
-  try { userConfig = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')); } catch {}
+  const userConfig = readSettings(configPath);
   return {
     ...defaults,
     ...userConfig,
@@ -97,8 +130,13 @@ function clampInt(value, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+function publicTask(task) {
+  const { runToken, webhookUrl, idempotencyFingerprint, deliveryPending, ...data } = task;
+  return data;
+}
+
 function publicSummary(task) {
-  const { output, events, ...summary } = task;
+  const { output, events, ...summary } = publicTask(task);
   return {
     ...summary,
     prompt: task.prompt ? task.prompt.slice(0, 240) : undefined,
@@ -120,9 +158,12 @@ class TaskStore {
     this.file = path.join(dataDir, 'tasks.json');
     this.auditFile = path.join(dataDir, 'audit.jsonl');
     try {
-      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8').replace(/^\uFEFF/, ''));
+      if (!Array.isArray(saved)) throw new Error('Invalid task history');
       const now = Date.now();
       for (const task of saved) {
+        if (!task || typeof task.id !== 'string' || !task.id || this.tasks.has(task.id) || !VALID_STATUSES.has(task.status))
+          throw new Error('Unexpected or duplicate task record');
         if (!Array.isArray(task.events)) task.events = [];
         if (typeof task.finalAnswer !== 'string') task.finalAnswer = '';
         if (typeof task.finalAnswerSource !== 'string') task.finalAnswerSource = 'none';
@@ -167,7 +208,9 @@ class TaskStore {
         this.tasks.set(task.id, task);
         if (task.idempotencyKey) this.idempotency.set(task.idempotencyKey, task);
       }
-    } catch {}
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('Invalid or inaccessible tasks.json. Original history preserved.');
+    }
   }
 
   list({ limit = 50, status, target } = {}) {
@@ -195,6 +238,7 @@ class TaskStore {
       deviceLabel: deviceInfo?.label || deviceInfo?.name || String(input.target).trim(),
       kind: input.kind,
       agent: input.agent || null,
+      agentPreset: input.agentPreset || '',
       prompt: input.prompt || '',
       command: input.command || '',
       cwd: input.cwd || '',
@@ -208,6 +252,7 @@ class TaskStore {
       events: [],
       timeoutSec: clampInt(input.timeoutSec, 5, 7200, input.kind === 'agent' ? 900 : 120),
       status: 'queued',
+      deliveryPending: true,
       attemptId: crypto.randomBytes(8).toString('hex'),
       runToken: crypto.randomBytes(16).toString('hex'),
       revision: 1,
@@ -371,7 +416,7 @@ class TaskStore {
   flush() {
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = null;
-    try { atomicWrite(this.file, JSON.stringify([...this.tasks.values()])); } catch {}
+    atomicWrite(this.file, JSON.stringify([...this.tasks.values()]));
   }
 
   audit(event, task) {
@@ -434,10 +479,30 @@ export function createControlServer(options = {}) {
   const rootDir = options.rootDir || ROOT_DIR;
   const config = options.config || loadConfig(rootDir);
   const dataDir = options.dataDir || process.env.GLCACS_DATA_DIR || path.join(rootDir, 'data');
-  const secrets = options.secrets || loadSecrets(dataDir, options.env || process.env);
+  const secrets = options.secrets || loadSecrets(dataDir, options.env || process.env,(config.expectedDevices || []).map(d=>d.id));
+  validateDeviceKeys(secrets);
   const recoveryGraceMs = Math.max(50, Number(config.recoveryGraceMs || process.env.GLCACS_RECOVERY_GRACE_MS || 60_000));
   const store = new TaskStore(dataDir, config.maxOutputChars || 2_000_000, recoveryGraceMs);
   const bridges = new Map();
+  const individual = Object.keys(secrets.deviceTokens || {}).length > 0;
+  const grants = new Map();
+  function grantFile(deviceId, fileId) {
+    if (!/^[a-f0-9]{16}$/.test(fileId)) return;
+    const key=deviceId + ':' + fileId;
+    const active=grants.get(key) || new Set();
+    grants.set(key,active);
+    const grant={expiresAt:Date.now()+35000};
+    active.add(grant);
+    return () => {
+      active.delete(grant);
+      if(!active.size && grants.get(key)===active) grants.delete(key);
+    };
+  }
+  function trustedDevice(deviceId, token) {
+    if (!individual) return Boolean(secrets.bridgeToken) && safeEqual(token, secrets.bridgeToken);
+    const expected = Object.hasOwn(secrets.deviceTokens, deviceId) && secrets.deviceTokens[deviceId];
+    return typeof expected === 'string' && expected.length > 0 && safeEqual(expected, token) && !ops.revoked(deviceId,token);
+  }
   const bridgeSockets = new Map();
   const authFailures = new Map();
   const recoveryTimers = new Map();
@@ -455,18 +520,17 @@ export function createControlServer(options = {}) {
   function resolveTarget(target) {
     const needle = String(target || '').trim().toLowerCase();
     if (!needle) return null;
+    const defined = (config.expectedDevices || []).find(d =>
+      [d.id, d.label, ...(d.aliases || [])].some(x => x && String(x).toLowerCase() === needle));
+    if (defined) {
+      const bridge = bridges.get(defined.id);
+      return { online: Boolean(bridge), bridge: bridge || null, id: defined.id, label: defined.label || defined.id };
+    }
     const connected = [...bridges.values()];
     for (const bridge of connected) {
-      const names = [bridge.info.deviceId, bridge.info.name, bridge.info.hostname, ...(bridge.info.aliases || [])]
+      const names = (individual ? [bridge.info.deviceId] : [bridge.info.deviceId, bridge.info.name, bridge.info.hostname, ...(bridge.info.aliases || [])])
         .filter(Boolean).map((v) => String(v).toLowerCase());
       if (names.includes(needle)) return { online: true, bridge, id: bridge.info.deviceId, label: bridge.info.name || bridge.info.deviceId };
-    }
-    for (const expected of config.expectedDevices || []) {
-      const names = [expected.id, expected.label, ...(expected.aliases || [])]
-        .filter(Boolean).map((v) => String(v).toLowerCase());
-      if (names.includes(needle)) {
-        return { online: false, bridge: null, id: expected.id, label: expected.label || expected.id };
-      }
     }
     return null;
   }
@@ -484,6 +548,7 @@ export function createControlServer(options = {}) {
       id: task.id,
       kind: task.kind,
       agent: task.agent,
+      agentPreset: task.agentPreset || undefined,
       command: task.command,
       prompt: task.kind === 'agent' && task.capabilityHint
         ? `${task.prompt}\n\n${task.capabilityHint}`
@@ -645,9 +710,13 @@ export function createControlServer(options = {}) {
 
   function dispatch(task, bridge) {
     const redeliverQueued = task.status === 'recovering' && task.recoveryFrom === 'queued';
-    if (task.status !== 'queued' && !redeliverQueued) return false;
+    if (ops.paused || (task.status !== 'queued' && !redeliverQueued) || task.deliveryPending !== true) return false;
+    if (bridge.ws.readyState !== WebSocket.OPEN || bridges.get(bridge.info.deviceId) !== bridge) return false;
     task.deviceId = bridge.info.deviceId;
     task.deviceLabel = bridge.info.name || bridge.info.deviceId;
+    // A crash beyond this point permits reconciliation but never automatic replay.
+    task.deliveryPending = false;
+    store.flush();
     const sent = sendToBridge(bridge, {
       type: 'task.start',
       task: wireTask(task)
@@ -684,13 +753,14 @@ export function createControlServer(options = {}) {
     const webhookUrl = await assertWebhookTarget(input.webhookUrl, {
       allowedHosts: Array.isArray(config.webhookAllowedHosts) ? config.webhookAllowedHosts : []
     });
-    const modelRecommendation = kind === 'agent'
+    const isDsh = input.agent === 'dsh';
+    const modelRecommendation = kind === 'agent' && !isDsh
       ? recommendModelForTask(promptText, { requestedModel: input.model || '' })
       : null;
     const model = kind === 'agent'
       ? String(input.model || modelRecommendation?.model || '').trim().slice(0, 200)
       : '';
-    if (kind === 'agent' && isBareProviderModel(model)) {
+    if (kind === 'agent' && !isDsh && isBareProviderModel(model)) {
       throw Object.assign(new Error(`Bare model name is not allowed: ${model}`), {
         statusCode: 400,
         code: 'model_invalid',
@@ -704,6 +774,7 @@ export function createControlServer(options = {}) {
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify({
       target, kind,
       agent: input.agent || '',
+      agentPreset: input.agentPreset || '',
       prompt: input.prompt ? String(input.prompt) : '',
       command: input.command ? String(input.command) : '',
       cwd: input.cwd || '',
@@ -729,7 +800,7 @@ export function createControlServer(options = {}) {
     const resolved = resolveTarget(target);
     if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
     if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
-    const routeSelection = kind === 'agent' && model
+    const routeSelection = kind === 'agent' && !isDsh && model
       ? selectTaskRoute(model, routeBreaker, { now: Date.now() })
       : { model, routeTier: null, circuitState: 'closed', routeFallback: null };
     const routedModel = routeSelection.model || model;
@@ -801,6 +872,13 @@ export function createControlServer(options = {}) {
       webhookConfigured: Boolean(webhookUrl),
       warnings
     };
+    // An async quota probe above may have let another request win the same key.
+    const concurrent = idemKey && store.findByIdempotencyKey(idemKey);
+    if (concurrent) {
+      if (concurrent.idempotencyFingerprint !== fingerprint) throw Object.assign(new Error('Idempotency key conflict'), {statusCode:409,code:'idempotency_conflict'});
+      return concurrent;
+    }
+    if (ops.paused) throw Object.assign(new Error('Dispatch paused'),{statusCode:409,code:'dispatch_paused'});
     const task = store.create({
       ...input, target, kind,
       prompt: input.prompt ? String(input.prompt) : '',
@@ -823,12 +901,15 @@ export function createControlServer(options = {}) {
       idempotencyKey: idemKey,
       idempotencyFingerprint: fingerprint
     }, resolved);
-    if (resolved.online) dispatch(task, resolved.bridge);
+    if (!resolved.online || !dispatch(task, resolved.bridge)) store.flush();
     return task;
   }
 
   function scheduleRouteFallback(task, bridge, errorCode) {
     if (!task || task.kind !== 'agent' || !isCircuitFailureCode(errorCode)) return false;
+    // No automatic replay after acceptance or when any external effect is possible.
+    if (task.agent==='dsh' || task.startedAt || task.output || task.events?.length ||
+        task.resultMeta?.externalSessionId || task.idempotencyKey?.startsWith('ops.')) return false;
     if ((task.routeAttempt || 0) >= 2) return false;
     const currentTier = task.routeTier || routeTierForModel(task.model)?.id || null;
     const fallback = selectFallbackRoute(task.model, currentTier, routeBreaker, { now: Date.now() });
@@ -860,6 +941,7 @@ export function createControlServer(options = {}) {
       circuitState: fallback.circuitState,
       routeFallback,
       routeAttempt: routeMeta.routeAttempt,
+      deliveryPending: true,
       attemptId: crypto.randomBytes(8).toString('hex'),
       runToken: crypto.randomBytes(16).toString('hex'),
       warnings,
@@ -888,12 +970,9 @@ export function createControlServer(options = {}) {
   }
 
   function flushQueuedForBridge(bridge) {
-    const aliases = new Set([bridge.info.deviceId, bridge.info.name, bridge.info.hostname, ...(bridge.info.aliases || [])]
-      .filter(Boolean).map((v) => String(v).toLowerCase()));
     for (const task of store.tasks.values()) {
       const queuedForDelivery = task.status === 'queued' || (task.status === 'recovering' && task.recoveryFrom === 'queued');
       if (queuedForDelivery && task.deviceId === bridge.info.deviceId) dispatch(task, bridge);
-      else if (queuedForDelivery && aliases.has(task.target.toLowerCase())) dispatch(task, bridge);
     }
   }
 
@@ -901,10 +980,14 @@ export function createControlServer(options = {}) {
     const tasks = [];
     for (const task of store.tasks.values()) {
       if (task.deviceId !== bridge.info.deviceId || TERMINAL_STATUSES.has(task.status)) continue;
+      if (task.deliveryPending) continue;
+      // Older clients may enqueue any reconciliation labelled "queued".
+      // Only task.start authorizes execution. No payload travels here.
+      const unconfirmed = task.status === 'queued' || (task.status === 'recovering' && task.recoveryFrom === 'queued');
       tasks.push({
-        ...wireTask(task),
-        status: task.status,
-        recoveryFrom: task.recoveryFrom || undefined,
+        id: task.id, attemptId: task.attemptId, runToken: task.runToken,
+        status: unconfirmed ? 'recovering' : task.status,
+        recoveryFrom: unconfirmed ? 'running' : task.recoveryFrom || undefined,
         waitingReason: task.waitingReason || undefined
       });
     }
@@ -1021,6 +1104,11 @@ export function createControlServer(options = {}) {
     } else if (task && !taskForBridge) {
       return;
     }
+    if (!taskForBridge) return;
+    if (TERMINAL_STATUSES.has(taskForBridge.status)) {
+      if (msg.type === 'task.result' && msg.outboxId) acknowledge(bridge,msg);
+      return;
+    }
     switch (msg.type) {
       case 'task.accepted':
         store.markActivity(taskForBridge, 'accepted');
@@ -1114,8 +1202,9 @@ export function createControlServer(options = {}) {
           else routeBreaker.releaseProbe(circuitTier);
         }
         taskForBridge.circuitState = circuitTier ? routeBreaker.state(circuitTier) : taskForBridge.circuitState;
-        if (status !== 'succeeded' && scheduleRouteFallback(taskForBridge, bridge, classifiedError.errorCode)) {
-          if (msg.outboxId) sendToBridge(bridge, { type: 'task.result.ack', id: msg.id, outboxId: msg.outboxId, ok: true });
+        if (status === 'failed' && !rawAnswer && !msg.meta?.externalSessionId &&
+            scheduleRouteFallback(taskForBridge, bridge, classifiedError.errorCode)) {
+          acknowledge(bridge,msg);
           break;
         }
         const routeMeta = circuitTier ? {
@@ -1143,10 +1232,20 @@ export function createControlServer(options = {}) {
           unknownReason: null,
           timeoutRequestedAt: null
         });
-        if (msg.outboxId) sendToBridge(bridge, { type: 'task.result.ack', id: msg.id, outboxId: msg.outboxId, ok: true });
+        acknowledge(bridge,msg);
         break;
       }
     }
+  }
+
+  function acknowledge(bridge,msg) {
+    try { store.flush(); }
+    catch {
+      // Keep the terminal envelope in the bridge outbox until disk is writable again.
+      bridge.ws.close(4010,'persistence unavailable');
+      return;
+    }
+    if (msg.outboxId) sendToBridge(bridge, {type:'task.result.ack', id:msg.id, outboxId:msg.outboxId, ok:true});
   }
 
   wss.on('connection', (ws) => {
@@ -1160,7 +1259,7 @@ export function createControlServer(options = {}) {
       if (!bridge) {
         let msg;
         try { msg = JSON.parse(String(raw)); } catch { ws.close(4400, 'bad json'); return; }
-        if (msg.type !== 'hello' || !safeEqual(msg.token || '', secrets.bridgeToken)) {
+        if (msg?.type !== 'hello' || !trustedDevice(String(msg.deviceId || msg.hostname || '').trim().slice(0, 100), msg.token)) {
           ws.close(4401, 'unauthorized');
           return;
         }
@@ -1169,6 +1268,9 @@ export function createControlServer(options = {}) {
         if (!deviceId) { ws.close(4400, 'deviceId required'); return; }
         const info = {
           deviceId,
+          version: typeof msg.version === 'string' ? msg.version.slice(0,32) : null,
+          capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.filter(n => typeof n === 'string').slice(0,32) : [],
+          projects: Array.isArray(msg.projects) ? msg.projects.filter(n => typeof n === 'string').slice(0,64) : [],
           name: String(msg.name || deviceId).slice(0, 100),
           hostname: String(msg.hostname || '').slice(0, 100),
           platform: String(msg.platform || '').slice(0, 50),
@@ -1181,13 +1283,14 @@ export function createControlServer(options = {}) {
         bridge = { info, ws, lastSeen: Date.now() };
         bridges.set(deviceId, bridge);
         bridgeSockets.set(ws, bridge);
+        ops.rememberDevice(bridge);
         sendToBridge(bridge, { type: 'hello.ack', ok: true, serverTime: new Date().toISOString() });
         reconcileSnapshot(bridge, msg.activeRuns);
         flushQueuedForBridge(bridge);
         reconcileTasksForBridge(bridge);
         return;
       }
-      handleBridgeMessage(bridge, raw);
+      if (bridges.get(bridge.info.deviceId) === bridge) handleBridgeMessage(bridge, raw);
     });
 
     ws.on('close', () => {
@@ -1195,6 +1298,7 @@ export function createControlServer(options = {}) {
       bridgeSockets.delete(ws);
       if (!bridge || bridges.get(bridge.info.deviceId)?.ws !== ws) return;
       bridges.delete(bridge.info.deviceId);
+      ops.rememberDevice(bridge);
       harnessService?.handleBridgeClosed(bridge.info.deviceId);
       for (const task of store.tasks.values()) {
         if (task.deviceId === bridge.info.deviceId && ['running', 'queued', 'waiting_human'].includes(task.status)) {
@@ -1207,6 +1311,10 @@ export function createControlServer(options = {}) {
   });
 
   const staleInterval = setInterval(() => {
+    for (const [key, active] of grants) {
+      for (const grant of active) if(grant.expiresAt<Date.now())active.delete(grant);
+      if (!active.size) grants.delete(key);
+    }
     const cutoff = Date.now() - 90_000;
     for (const bridge of bridges.values()) {
       if (bridge.lastSeen < cutoff) bridge.ws.terminate();
@@ -1229,9 +1337,18 @@ export function createControlServer(options = {}) {
     return false;
   }
 
-  function requireBridgeOrConsoleAuth(req, res) {
+  function requireBridgeOrConsoleAuth(req, res, fileId) {
     const bearer = bearerFrom(req);
-    if (safeEqual(bearer, secrets.bridgeToken) || safeEqual(bearer, secrets.consoleToken)) return true;
+    if (safeEqual(bearer, secrets.consoleToken)) return true;
+    if (!individual && trustedDevice('', bearer)) return true;
+    for (const id of bridges.keys()) {
+      if (!trustedDevice(id, bearer)) continue;
+      if ([...(grants.get(id + ':' + fileId) || [])].some(g=>g.expiresAt>Date.now())) return true;
+      if ([...store.tasks.values()].some(task => task.deviceId === id && !TERMINAL_STATUSES.has(task.status)
+          && task.files?.some(f => f.fileId === fileId))) return true;
+      sendError(res, 403, 'file_not_granted', 'File unavailable for this device');
+      return false;
+    }
     return requireAuth(req, res);
   }
 
@@ -1244,10 +1361,14 @@ export function createControlServer(options = {}) {
       return false;
     }
     const bearer = bearerFrom(req);
-    if (safeEqual(bearer, secrets.consoleToken) || (secrets.apiToken && safeEqual(bearer, secrets.apiToken))) return true;
+    if (safeEqual(bearer, secrets.consoleToken)) return true;
+    if (scope === 'devices:read' && secrets.devicesToken && safeEqual(bearer, secrets.devicesToken)) return true;
+    if (scope !== 'devices:read' && secrets.apiToken && safeEqual(bearer, secrets.apiToken)) return true;
     if (scope === 'runs:read' && secrets.runsToken && safeEqual(bearer, secrets.runsToken)) return true;
     if (scope === 'usage:read' && secrets.usageToken && safeEqual(bearer, secrets.usageToken)) return true;
-    const knownReadToken = (secrets.runsToken && safeEqual(bearer, secrets.runsToken))
+    const knownReadToken = (secrets.devicesToken && safeEqual(bearer, secrets.devicesToken))
+      || (secrets.apiToken && safeEqual(bearer, secrets.apiToken))
+      || (secrets.runsToken && safeEqual(bearer, secrets.runsToken))
       || (secrets.usageToken && safeEqual(bearer, secrets.usageToken));
     if (knownReadToken) {
       sendError(res, 403, 'insufficient_scope', `Token does not grant ${scope}`);
@@ -1267,6 +1388,18 @@ export function createControlServer(options = {}) {
     requireBridgeOrConsoleAuth,
     sendToBridge,
     createTask: createAndDispatch,
+    waitReceipt(task, seconds) {
+      const ready = () => TERMINAL_STATUSES.has(task.status) || ['unknown','waiting_human'].includes(task.status)
+        || (!seconds && task.resultMeta?.accepted);
+      if (ready()) return;
+      return new Promise(resolve => {
+        const finish = () => { clearTimeout(timer);store.listeners.delete(check);resolve(); };
+        const check = changed => { if (changed.id===task.id && ready()) finish(); };
+        const timer=setTimeout(finish,(seconds || 6)*1000);
+        timer.unref?.();
+        store.listeners.add(check);
+      });
+    },
     publicTask: publicSummary,
     resolveBridge: (target) => {
       const r = resolveTarget(target);
@@ -1409,6 +1542,10 @@ export function createControlServer(options = {}) {
       res.setHeader('Allow', 'GET');
       return sendError(res, 405, 'method_not_allowed', 'Only GET is supported');
     }
+    if (url.pathname === '/api/v1/devices') {
+      if (!requireScope(req, res, 'devices:read')) return;
+      return sendJson(res, 200, devicesView());
+    }
     const requiredScope = url.pathname.startsWith('/api/v1/usage') ? 'usage:read' : 'runs:read';
     if (!requireScope(req, res, requiredScope)) return;
 
@@ -1486,6 +1623,7 @@ export function createControlServer(options = {}) {
         label: item.label || item.id,
         platform: item.platform || '',
         aliases: item.aliases || [],
+        lastSeen: ops.ledger.get('seen',item.id)?.lastSeen || null,
         online: false,
         profiles: [],
         pipeAlive: null,
@@ -1509,7 +1647,45 @@ export function createControlServer(options = {}) {
     return { ok: true, onlineCount: devices.filter((d) => d.online).length, devices };
   }
 
+  function devicesView() {
+    const { devices, onlineCount } = deviceStatus();
+    return { onlineCount, sampledAt: new Date().toISOString(), devices: devices.map(d => ({
+      id: d.id, label: (config.expectedDevices || []).find(s => s.id === d.id)?.label || d.id,
+      platform: d.platform, online: d.online, version: d.version || null,
+      lastSeen: d.lastSeen || null, pipeAlive: d.pipeAlive, projects: d.projects || [],
+      capabilities: d.capabilities || [], identity: !individual ? 'shared' : !secrets.deviceTokens[d.id] ? 'disabled' :
+        ops.revoked(d.id,secrets.deviceTokens[d.id]) ? 'revoked' : 'individual',
+      profiles: (d.profiles || []).filter(p => p && typeof p.name === 'string').map(p =>
+        ({ name: p.name, available: p.available === true, pipeAlive: p.pipeAlive ?? null }))
+    })) };
+  }
+
+  const ops = new Operations({
+    dataDir, config, devicesView, files, grantFile, requireAuth, sendJson, readJsonBody, bearerFrom,
+    resume() { for (const b of bridges.values()) flushQueuedForBridge(b); },
+    deviceCredential: id => individual && typeof id==='string' && Object.hasOwn(secrets.deviceTokens,id) && secrets.deviceTokens[id],
+    detach(id) {
+      for (const key of grants.keys()) if(key.startsWith(id+':')) grants.delete(key);
+      const b=bridges.get(id);
+      if (b) b.ws.close(4401,'credential revoked');
+    },
+    createTask:createAndDispatch, getTask:key=>store.get(key), findTask:key=>store.findByIdempotencyKey(key),
+    cancelTask(key) {
+      const t=store.get(key);
+      if (!t || TERMINAL_STATUSES.has(t.status)) return;
+      const b=bridges.get(t.deviceId);
+      if (b) sendToBridge(b,{type:'task.cancel',id:t.id,reason:'user'});
+      else if(t.status==='queued') store.transition(t,'cancelled',{error:'Workflow cancelled'});
+    },
+    isAdmin: token => !!token && safeEqual(token, secrets.consoleToken),
+    isReadToken: token => [secrets.runsToken, secrets.usageToken, secrets.devicesToken, secrets.apiToken].some(k => k && safeEqual(token,k)),
+    attention: () => [...store.tasks.values()].filter(t => ['waiting_human','unknown'].includes(t.status))
+      .map(t => ({ id: t.id, target: t.deviceId, status: t.status, since: t.updatedAt })),
+    call: (device, name, args) => harnessService.callBridge(device, 'capability.run', { name, args }, 30000)
+  });
+
   async function handleApi(req, res, url) {
+    if (url.pathname === '/api/v1/ops' || url.pathname.startsWith('/api/v1/ops/')) return ops.handle(req,res,url);
     if (url.pathname.startsWith('/api/harness') || url.pathname.startsWith('/api/files') || url.pathname.startsWith('/api/bridge-files/')) {
       await harnessService.handle(req, res, url);
       return;
@@ -1519,7 +1695,7 @@ export function createControlServer(options = {}) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: 'GLCACS', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
+      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'1.0.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
     }
     if (!requireAuth(req, res)) return;
 
@@ -1562,17 +1738,17 @@ export function createControlServer(options = {}) {
       const task = store.get(match[1]);
       if (!task) return sendError(res, 404, 'task_not_found', 'Task not found');
       const sub = match[2] || '';
-      if (!sub && req.method === 'GET') return sendJson(res, 200, { task });
+      if (!sub && req.method === 'GET') return sendJson(res, 200, { task: publicTask(task) });
       if (sub === '/cancel' && req.method === 'POST') {
-        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task });
+        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task: publicTask(task) });
         const bridge = bridges.get(task.deviceId);
         if (bridge) sendToBridge(bridge, { type: 'task.cancel', id: task.id, reason: 'user' });
         else store.transition(task, 'cancelled', { error: 'Cancelled while bridge offline' });
-        return sendJson(res, 200, { task });
+        return sendJson(res, 200, { task: publicTask(task) });
       }
       if (sub === '/wait' && req.method === 'GET') {
         const timeoutMs = clampInt(url.searchParams.get('timeoutSec'), 1, 300, 60) * 1000;
-        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task });
+        if (TERMINAL_STATUSES.has(task.status)) return sendJson(res, 200, { task: publicTask(task) });
         await new Promise((resolve) => {
           const finish = () => { clearTimeout(timer); store.listeners.delete(onDone); resolve(); };
           const timer = setTimeout(finish, timeoutMs);
@@ -1582,7 +1758,7 @@ export function createControlServer(options = {}) {
           };
           store.listeners.add(onDone);
         });
-        return sendJson(res, 200, { task: store.get(task.id) });
+        return sendJson(res, 200, { task: publicTask(store.get(task.id)) });
       }
     }
     return sendError(res, 404, 'not_found', 'Endpoint not found');
@@ -1592,8 +1768,9 @@ export function createControlServer(options = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendError(res, 405, 'method_not_allowed', 'Method not allowed');
     }
-    const fileName = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    const allowed = new Set(['index.html', 'app.js', 'styles.css', 'lucide-subset.js']);
+    const fileName = url.pathname === '/' ? 'index.html' : ['/ops','/ops/'].includes(url.pathname) ? 'ops.html' : url.pathname.slice(1);
+    const allowed = new Set(['index.html', 'app.js', 'styles.css', 'lucide-subset.js',
+      'ops.html','ops.css','ops.js','antonio-latin.woff2','OFL-antonio.txt']);
     if (!allowed.has(fileName)) {
       securityHeaders(res);
       res.writeHead(404);
@@ -1669,6 +1846,7 @@ export function createControlServer(options = {}) {
       timeoutFallbackTimers.clear();
       timeoutAnchors.clear();
       clearInterval(staleInterval);
+      ops.close();
       for (const ws of bridgeSockets.keys()) ws.terminate();
       store.flush();
       return new Promise((resolve) => {
@@ -1683,7 +1861,7 @@ if (isMain) {
   const control = createControlServer();
   control.listen().then((address) => {
     console.log(`[glcacs] listening on http://${control.config.host}:${address.port}`);
-    console.log(`[glcacs] console: ${control.config.publicBaseUrl || `http://${control.config.host}:${address.port}`}/#key=${control.secrets.consoleToken}`);
+    console.log('[glcacs] console /ops • use the local access file to sign in');
     console.log(`[glcacs] bridge token file: ${path.join(control.dataDir, 'secrets.json')}`);
   }).catch((error) => {
     console.error('[glcacs] failed to start:', error);

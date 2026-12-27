@@ -490,7 +490,10 @@ test('Bridge keeps Codex/DSH work running across control WS disconnect and persi
   assert.equal(entry.taskId, created.task.id);
   assert.equal(entry.message.status, 'succeeded');
   assert.equal(entry.attemptId, created.task.attemptId);
-  assert.equal(entry.runToken, created.task.runToken);
+  assert.equal(Object.hasOwn(created.task, 'runToken'), false);
+  const persisted = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks.json'), 'utf8')).find(t => t.id === entry.taskId);
+  assert.match(persisted.runToken, /^[0-9a-f]{32}$/);
+  assert.equal(entry.runToken, persisted.runToken);
   assert.equal(fs.existsSync(path.join(runtimeDir, 'result-outbox.jsonl')), true);
 });
 test('OpenCode Go usage adapter reads ccSwitch credential and returns normalized quota without exposing it', async () => {

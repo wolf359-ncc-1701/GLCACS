@@ -77,8 +77,8 @@ export class HarnessService {
     const requireConsole = () => opts.requireAuth(req, res);
     try {
       if (pathName.startsWith('/api/bridge-files/')) {
-        if (!opts.requireBridgeOrConsoleAuth(req, res)) return true;
         const fileId = pathName.split('/').pop();
+        if (!opts.requireBridgeOrConsoleAuth(req, res, fileId)) return true;
         const meta = opts.files.get(fileId);
         const filePath = opts.files.blobPath(fileId);
         if (!meta || !filePath) { sendJson(res, 404, { error: { code: 'file_not_found', message: 'File not found' } }); return true; }
@@ -229,17 +229,13 @@ export class HarnessService {
       const mode = (input.mode || input.deliveryMode) === 'steer' ? 'steer' : 'queue';
       const sessionId = input.sessionId === '__new__' ? '' : (input.sessionId || '');
       if (!text.trim() && !files.length) return { status: 400, body: { error: { code: 'empty_message', message: 'text/prompt or files is required' } } };
-      if (agent === 'dsh') {
-        const waitSec = Number(input.waitSec || 0);
-        const effectiveText = capabilityHint ? `${text}\n\n${capabilityHint}` : text;
-        const data = await this.callBridge(target, 'messages.send', { ...input, sessionId, sessionTitle: input.sessionTitle || '', text: effectiveText, capabilityPacks, mode, files }, (waitSec > 0 ? Math.min(120, waitSec) + 20 : 90) * 1000);
-        return { status: 200, body: { ok: true, ...data } };
-      }
+      const dsh = agent === 'dsh';
       const task = await opts.createTask({
         target,
         kind: 'agent',
-        agent: 'codex',
+        agent: dsh ? 'dsh' : 'codex',
         prompt: text,
+        agentPreset: dsh && typeof input.agentPreset === 'string' ? input.agentPreset : '',
         capabilityPacks,
         capabilityHint,
         sessionId: sessionId || '',
@@ -255,7 +251,16 @@ export class HarnessService {
         webhookUrl: input.webhookUrl || '',
         idempotencyKey: input.idempotencyKey || ''
       });
-      return { status: 201, body: { ok: true, accepted: true, taskId: task.id, sessionId, mode, task: opts.publicTask(task), detail: `/api/tasks/${task.id}` } };
+      const wait = Math.min(120,Math.max(0,Number(input.waitSec) || 0));
+      if (dsh) await opts.waitReceipt(task, wait);
+      return { status: dsh ? 200 : 201, body: {
+        ok:true, accepted: dsh ? !!task.resultMeta?.accepted : true,
+        taskId:task.id, sessionId:task.sessionId || sessionId, mode:task.resultMeta?.mode || mode,
+        task:opts.publicTask(task), detail:'/api/tasks/' + task.id,
+        ...(dsh ? { requestedMode:mode, created:!!task.resultMeta?.created, selectedModel:task.resultMeta?.selectedModel || null } : {}),
+        ...(dsh && wait ? { text:task.finalAnswer, finalAnswer:task.finalAnswer, finalAnswerSource:task.finalAnswerSource,
+          events:task.events, status:task.status, stopReason:task.finalAnswerMeta?.stopReason || task.waitingReason } : {})
+      } };
     }
     if (agent === 'codex') {
       const actionMap = {

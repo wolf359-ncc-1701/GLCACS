@@ -251,15 +251,26 @@ export class DshHarness {
             }
           } catch {}
         }
+        let cursor=0, otherTurn=false;
+        if (payload.onAccepted) {
+          try {
+            const state=await this.client.rpc('session/state',{request:{sessionId}});
+            cursor=Number(state.cursor)||0;
+            otherTurn=Boolean(state.running || state.queue?.length);
+          } catch { otherTurn=true; }
+        }
+        const requestId=crypto.randomUUID();
         const receipt = await this.client.rpc('session/prompt', {
           request: {
-            requestId: crypto.randomUUID(),
+            requestId,
             sessionId,
             mode,
             content
           }
         });
         const result = { accepted: Boolean(receipt?.accepted !== false), sessionId, mode, requestedMode: payload.mode || mode, selectedModel: selected, created: Boolean(created) };
+        if (!result.accepted) throw new Error('DSH rejected session prompt');
+        payload.onAccepted?.({ ...result,requestId });
         let lastAssistantText = '';
         const waitSec = Number(payload.waitSec || 0);
         if (waitSec > 0) {
@@ -269,6 +280,7 @@ export class DshHarness {
           let pieces = [];
           let events = [];
           const seenEventKeys = new Set();
+          let paused=false, failures=0, correlated=false;
           while (Date.now() - lastActivityAt < idleTimeoutMs) {
             if (payload.signal?.aborted) {
               await this.client.cancelSession(sessionId);
@@ -279,22 +291,47 @@ export class DshHarness {
             try {
               const w = await this.client.rpc('session/wait', { request: { sessionId, timeoutMs: remain } });
               state = w.state;
-              const records = [...(w.output?.records || [])].sort((a, b) => Number(a.event?.seq || 0) - Number(b.event?.seq || 0));
-              if (records.length) {
-                lastActivityAt = Date.now();
-                payload.onActivity?.('dsh-wait');
-              }
+              failures=0;
+              const records = [...(w.output?.records || [])].sort((a,b)=>Number(a.event?.seq||0)-Number(b.event?.seq||0))
+                .filter(record=>{
+                  const e=record.event || record;
+                  const tag=e.requestId || e.data?.requestId;
+                  if(tag && tag!==requestId) return false;
+                  if(e.seq && Number(e.seq)<=cursor)return false;
+                  if(tag===requestId && e.type==='assistant/message')correlated=true;
+                  if(!tag && (correlated || otherTurn || payload.ambiguous?.()))return false;
+                  return true;
+                });
               const ex = extractAssistantText(records);
+              if(records.length)cursor=Math.max(cursor,...records.map(r=>Number(r.event?.seq || r.seq || 0)));
               if (ex.text) pieces.push(ex.text);
               for (const event of ex.events) {
-                const key = `${event.kind}:${event.text || JSON.stringify(event.data || '')}`;
+                const key = event.kind + ':' + (event.text || JSON.stringify(event.data || ''));
                 if (seenEventKeys.has(key)) continue;
                 seenEventKeys.add(key);
-                events.push(event);
+                if(events.length<1000)events.push(event);
+                lastActivityAt=Date.now();
+                if(!paused)payload.onActivity?.('dsh-wait');
               }
               if (ex.lastText) lastAssistantText = ex.lastText;
-              if (w.reason === 'idle' || w.reason === 'input-required') { result.stopReason = w.reason; break; }
-            } catch {}
+              if(w.reason==='input-required' && payload.onState){
+                if(!paused)payload.onState('waiting_human','input-required');
+                paused=true;
+                await new Promise(r=>setTimeout(r,750));
+                lastActivityAt=Date.now();
+                continue;
+              }
+              if(paused){paused=false;payload.onState('running');payload.onActivity?.('dsh-resumed');}
+              if (w.reason === 'idle' || w.reason === 'input-required') {
+                result.stopReason=w.reason;
+                if(payload.onAccepted && !correlated && (otherTurn || payload.ambiguous?.()))result.ambiguous=true;
+                break;
+              }
+            } catch(error) {
+              if (error.code==='session/wait-timeout')continue;
+              if (++failures>=3){result.ambiguous=true;break;}
+              await new Promise(r=>setTimeout(r,300*failures));
+            }
           }
           result.state = state;
           result.text = pieces.join('\n\n');

@@ -7,6 +7,13 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(root, 'deploy', 'out');
 fs.mkdirSync(outDir, { recursive: true });
 const secrets = JSON.parse(fs.readFileSync(path.join(root, 'data', 'secrets.json'), 'utf8'));
+function deviceToken(id) {
+  if (!Object.keys(secrets.deviceTokens || {}).length) return secrets.bridgeToken;
+  if (!secrets.deviceTokens[id]) throw new Error('Missing individual credential for '+id);
+  return secrets.deviceTokens[id];
+}
+const modules=['bridge.mjs','capabilities.mjs','dsh-client.mjs','dsh-pair.mjs','dsh-harness.mjs',
+  'codex-store.mjs','codex-app-pipe.mjs','opencode-usage.mjs'].map(f=>path.join(root,'bridge',f));
 const sshKey = process.env.GLCACS_SSH_KEY || path.join(os.homedir(), '.ssh', 'glcacs_ed25519');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : 'all';
 const wsServerUrl = process.env.GLCACS_REMOTE_WS_URL || 'wss://desktop-pl0iie1.tail59f5f7.ts.net/ws/bridge';
@@ -38,7 +45,7 @@ if (only === 'all' || only === 'mac') {
   const nodeBin = '/Applications/ChatGPT.app/Contents/Resources/node';
   const configFile = write('mac-config.json', JSON.stringify({
     serverUrl: wsServerUrl,
-    token: secrets.bridgeToken,
+    token: deviceToken('mac'),
     deviceId: 'mac',
     name: 'Mac',
     aliases: ['mac', 'macbook'],
@@ -71,7 +78,7 @@ if (only === 'all' || only === 'mac') {
 </dict></plist>\n`);
   const macSsh = ['-i', sshKey, '-o', 'BatchMode=yes', 'verity_a@100.76.152.114'];
   run('ssh', [...macSsh, 'mkdir -p ~/.glcacs ~/Library/LaunchAgents && chmod 700 ~/.glcacs']);
-  run('scp', ['-i', sshKey, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), path.join(root, 'bridge', 'dsh-harness.mjs'), path.join(root, 'bridge', 'codex-store.mjs'), path.join(root, 'bridge', 'codex-app-pipe.mjs'), path.join(root, 'bridge', 'opencode-usage.mjs'), `verity_a@100.76.152.114:${macDir}/`]);
+  run('scp', ['-i', sshKey, ...modules, `verity_a@100.76.152.114:${macDir}/`]);
   run('scp', ['-i', sshKey, configFile, `verity_a@100.76.152.114:${macDir}/config.json`]);
   run('scp', ['-i', sshKey, plist, `verity_a@100.76.152.114:${macDir}/`]);
   const script = `set -eu
@@ -110,7 +117,7 @@ if (only === 'all' || only === 'android') {
   const androidDir = '/data/data/com.termux/files/home/.glcacs';
   const configFile = write('android-config.json', JSON.stringify({
     serverUrl: wsServerUrl,
-    token: secrets.bridgeToken,
+    token: deviceToken('dn2101'),
     deviceId: 'dn2101',
     name: 'Android DSH',
     aliases: ['android', 'dn2101', 'dsh', 'dsh-go'],
@@ -151,7 +158,7 @@ echo $! > "$DIR/bridge.pid"
   const androidSsh = ['-i', sshKey, '-o', 'BatchMode=yes', '-p', '8022', 'u0_a476@100.116.187.91'];
   const androidScp = ['-i', sshKey, '-P', '8022', '-o', 'BatchMode=yes'];
   run('ssh', [...androidSsh, `mkdir -p ${androidDir} ~/.termux/boot && chmod 700 ${androidDir}`]);
-  run('scp', [...androidScp, path.join(root, 'bridge', 'bridge.mjs'), path.join(root, 'bridge', 'dsh-client.mjs'), path.join(root, 'bridge', 'dsh-pair.mjs'), path.join(root, 'bridge', 'dsh-harness.mjs'), path.join(root, 'bridge', 'codex-store.mjs'), path.join(root, 'bridge', 'codex-app-pipe.mjs'), path.join(root, 'bridge', 'opencode-usage.mjs'), startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
+  run('scp', [...androidScp, ...modules, startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
   run('scp', [...androidScp, configFile, `u0_a476@100.116.187.91:${androidDir}/config.json`]);
   const script = `set -eu
 DIR="${androidDir}"
