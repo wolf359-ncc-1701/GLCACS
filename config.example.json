@@ -13,6 +13,8 @@
   "webhookTimeoutMs": 5000,
   "opsWebhookUrl": "",
   "ccSwitchRoute": null,
+  "runtimePlanner": null,
+  "runtimeServices": {},
   "modelPricing": {},
   "costUnit": "",
   "expectedDevices": [

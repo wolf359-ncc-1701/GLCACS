@@ -638,6 +638,30 @@ footer,
   padding: 12px 0;
   border-top: 1px solid var(--line);
 }
+#launch {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#launch button { flex: 1 1 115px; }
+#run-options {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+#run-options > summary { color: var(--cyan); }
+#planning { color: var(--cyan); }
+#runtime-answer {
+  border-left: 3px solid var(--cyan);
+  padding: 13px 16px;
+  background: var(--field);
+  max-height: 50vh;
+  overflow: auto;
+  font: 500 16px/1.65 system-ui, sans-serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.steps li > div { min-width: 0; }
+.steps details { margin-top: 8px; }
 .step-index {
   font: 500 20px/30px var(--display);
   color: var(--cyan);

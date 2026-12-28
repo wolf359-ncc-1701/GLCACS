@@ -41,6 +41,9 @@ const states = {
   timeout: '已超时',
 };
 const kinds = {
+  runtime: '通用委托',
+  network: '单个公网域名连通性',
+  inbox: '免管理端审批交接本人附件',
   compose: '多步执行',
   migrate: 'ccSwitch 配置迁移',
   rollback: '撤销配置导入',
@@ -56,6 +59,21 @@ const areas = { personal: '个人', project: '项目', device: '设备', experie
 const status = (state) =>
   '<span class="status ' + esc(state) + '">' + esc(states[state] || state) + '</span>';
 const issues = {
+  planner_limit: '规划请求过于频繁或已用完本小时额度。请稍后再试，或跳过模型规划。',
+  planner_invalid: '模型没有生成可执行的计划。请补充目标和节点后重试。',
+  planner_unavailable: '规划不可用或计划未通过校验。现仅预览本机执行申请，需管理员批准。',
+  invalid_dependencies: '步骤引用了无效的前序结果。',
+  device_mismatch: '目标里提到的设备与选中的节点不一致。',
+  invalid_proposal: '步骤格式无效，未执行。',
+  invalid_service: '请在目标中填写一个完整的公网域名或已登记的别名。',
+  comparison_failed: '两步的实际结果不同，请展开证据核对。',
+  draft_expired: '这份预览已使用或已过期。请先查看最近委托，再决定是否重新预览。',
+  attachment_unused: '没有可处理附件的步骤，请明确说明要如何使用附件。',
+  compute_file_too_large: '隔离计算仅接收 96 KiB 以内的 UTF-8 文本。',
+  target_offline: '目标设备离线或未独立配对，请检查设备状态。',
+  capability_changed: '设备提供的能力已变化，请重新预览。',
+  too_many_drafts: '未使用的计划过多，请稍后再试。',
+  native_review_required: '这类目标需申请本机执行，请提交原始目标。',
   pair_not_found: '配对码无效、已使用或过期，请重新发起配对。',
   pair_limit: '当前配对请求过多，请稍后重试。',
   pair_already_approved: '此设备已经批准。',
@@ -63,7 +81,7 @@ const issues = {
   manifest_invalid: '清单、源文件、预览、成品或预期单位不一致，已停止交付。',
   select_three_nodes: '请为三端交付选定三个不同的设备。',
   dispatch_paused: '控制机已暂停派发。',
-  invalid_targets: '请选择两个不同的节点。',
+  invalid_targets: '请选用授权范围内的有效节点，不要重复选同一台设备。',
   choose_workflow_template: '未能识别目标，请直接选择执行流程。',
   unknown_file: '请先选择流程和附件。',
   invalid_project_id: '请先选择 Git 项目对照并填写项目 ID。',
@@ -78,12 +96,12 @@ const issues = {
   sensitive_goal_requires_adapter: '请填写任务，凭据迁移请使用专用流程，勿把密钥发给智能体。',
   ambiguous_device: '一个步骤只允许一个设备。请将每个节点的指令单独写一行。',
   choose_step_device: '请明确每一步的节点，例如“先让 Windows 检查日志，然后让 Mac 分析结果”。',
-  invalid_session_target: '指定会话仅支持单步、多步执行流程中的单个节点。',
+  invalid_session_target: '续接会话时请明确选择一个授权节点和匹配的原生会话。',
   invalid_clause_count: '请提供 1 至 8 个步骤。',
   agent_unavailable: '目标节点的智能体未就绪，请检查节点或更换设备。',
   invalid_policy_devices: '请至少选择一台已登记设备。',
-  invalid_policy_templates: '请至少选择一项手机流程。',
-  invalid_policy_sessions: '请核对会话 ID、设备和智能体，并启用多步执行。',
+  invalid_policy_templates: '请至少选择一项流程。连通性检查需启用通用委托，免审批交接需同时启用文件交接。',
+  invalid_policy_sessions: '请核对会话 ID、设备和智能体，并启用通用委托或多步执行。',
   provider_identical: 'Mac 已有相同配置，本次未写入。',
   provider_conflict: 'Mac 已有同名配置，已阻止覆盖。',
   source_changed: '源配置已变化，请重新预览。',
@@ -152,7 +170,7 @@ async function request(route = '', body, method = body === undefined ? 'GET' : '
       cache: 'no-store',
       redirect: 'error',
       body: file ? body : JSON.stringify(body),
-      signal: AbortSignal.timeout(file ? 120000 : 14000),
+      signal: AbortSignal.timeout(file ? 120000 : route === '/plans' ? 41000 : 14000),
     });
   } catch {
     throw new Error('未收到控制机响应。请检查网络，重试原委托将使用相同编号。');
@@ -383,6 +401,9 @@ function showScope(g) {
     'verify',
     'handoff',
     'compose',
+    'runtime',
+    'network',
+    'inbox',
     'migrate',
   ]
     .map((k) => box(k, kinds[k], p.templates.includes(k)))
@@ -419,7 +440,7 @@ function drawScope() {
   for (const opt of $('template').options) {
     if (!opt.value) continue;
     if (!opt.dataset.title) opt.dataset.title = opt.textContent;
-    opt.disabled = !allowed(opt.value);
+    opt.disabled = !allowed(opt.value) || (opt.value === 'runtime' && !state.runtime);
     opt.hidden = opt.value === 'release' && !admin();
     const text = opt.dataset.title + (opt.disabled ? ' · 未授权' : '');
     if (opt.textContent !== text) opt.textContent = text;
@@ -433,7 +454,9 @@ function drawScope() {
   $('scope-note').hidden = admin();
   $('scope-note').textContent = blocked.length
     ? '未授权 · ' + blocked.join('、') + '。请管理员在「访问管理 → 授权记录」编辑范围。'
-    : '文件写入、配置迁移及智能体调用须由管理员批准。';
+    : state.runtime
+      ? '可在授权节点上运行通用委托。敏感操作须由管理员批准。'
+      : '文件写入、配置迁移及智能体调用须由管理员批准。';
   $('sample').disabled = !allowed('hardware');
   options('bound-session', [
     ['', '新建会话'],
@@ -454,7 +477,8 @@ function drawState() {
   render('recent', jobs(state.workflows.slice(0, 4)));
   drawHistory();
   $('paused').hidden = !state.paused;
-  $('submit-job').disabled = state.paused;
+  $('submit-job').disabled = state.paused || submitting;
+  $('instant').disabled = state.paused || submitting || planning;
   render('meters', meters(state.telemetry || []));
   render(
     'sensors',
@@ -653,6 +677,10 @@ function drawNotes() {
   );
 }
 const describe = {
+  'data.compute': '隔离计算',
+  'network.check': '连通性检查 · 3 次 ICMP',
+  'result.compare': '比对两步结果',
+  'model.reply': '模型直接作答 · 未调用设备',
   'agent.run': '分析目标',
   'agent.execute': '按批准指令执行',
   'ccswitch.inspect': '检查源配置、目标数据库和本机路由',
@@ -695,6 +723,12 @@ function steps(plan) {
           ' · ' +
           esc(s.action) +
           '</code>' +
+          (plan.template === 'runtime' && s.dependsOn.length && !s.action.startsWith('report.')
+            ? '<small>取自步骤 ' + s.dependsOn.map((i) => i + 1).join('、') + '</small>'
+            : '') +
+          (s.readsFile ? '<small>读取上传的原件</small>' : '') +
+          (s.code ? '<details><summary>查看计算代码</summary><pre>' + esc(s.code) + '</pre></details>' : '') +
+          (s.args?.host ? '<p>域名 ' + esc(s.args.host) + '</p>' : '') +
           (s.args?.projectId ? '<p>项目 ' + esc(s.args.projectId) + '</p>' : '') +
           (s.instruction ? '<p class="plain">' + esc(s.instruction) + '</p>' : '') +
           (s.sessionId ? '<code>续接会话 · ' + esc(s.sessionId) + '</code>' : '') +
@@ -710,6 +744,33 @@ function steps(plan) {
 }
 function references(p) {
   let html = '';
+  if (p.template === 'runtime') {
+    const labels = {
+      local: '申请本机执行',
+      model: '模型规划',
+      structured: '指定步骤',
+      fallback: '待人工确认',
+    };
+    html +=
+      '<div class="reference"><strong>' +
+      esc(labels[p.planner]) +
+      '</strong>' +
+      (p.plannerUsage ? '<code>' + esc(p.plannerUsage.model) + '</code>' : '') +
+      (p.warning ? '<p class="caution">' + esc(issues[p.warning] || p.warning) + '</p>' : '') +
+      (p.id
+        ? ''
+        : '<p>' +
+          (p.steps.some((s) => s.approval)
+            ? '需要本机权限。提交后由管理员逐步审批。'
+            : '确认后可直接执行。') +
+          ' 预览有效至 ' +
+          time(p.expiresAt) +
+          '</p>') +
+      '</div>';
+  }
+  if (p.steps.some((s) => s.confirm))
+    html +=
+      '<p class="caution">仅交接本人上传的原件，写入目标专用收件箱，不覆盖、不打开。请核对文件和目标。</p>';
   if (p.route) {
     const r = p.route;
     html +=
@@ -836,7 +897,7 @@ function showDecision(j) {
     esc(a.operationId) +
     '</code><div class="actions">' +
     action('approve', '批准本次操作', 'approve') +
-    (j.steps.filter((s) => s.approval && !s.approved).length > 1
+    (j.template !== 'runtime' && j.steps.filter((s) => s.approval && !s.approved).length > 1
       ? action('plan', '批准整单 · 含后续步骤')
       : '') +
     action('reject', '拒绝并结束') +
@@ -849,23 +910,30 @@ function drawDetail(j) {
   const content =
     (j.template === 'briefing' || j.template === 'hardware') && rows?.length
       ? '<div class="readings">' + meters(rows) + '</div>'
-      : report?.answer
-        ? '<h3>' +
-          (j.template === 'compose' ? '执行回复' : '复核意见') +
-          '</h3><p class="plain">' +
+      : j.template === 'runtime' && report
+        ? '<div class="row"><h3>' +
+          (j.steps[0].action === 'model.reply' ? '模型回复' : '执行结果') +
+          '</h3><button id="copy-result">复制结果</button></div><pre id="runtime-answer">' +
           esc(report.answer) +
-          '</p>'
-        : j.template === 'git' && rows?.length
-          ? '<p>' +
-            (rows.length > 1 ? (report.sameCommit ? '提交一致' : '未确认提交一致') : '仅有一端数据') +
-            '</p>' +
-            rows
-              .map(
-                (d) =>
-                  '<code>' + esc(d.id) + ' · ' + esc(d.branch) + ' · ' + esc(d.head || '无提交') + '</code>'
-              )
-              .join('')
-          : '';
+          '</pre>' +
+          (report.truncated ? '<small>结果较长，完整内容见步骤证据。</small>' : '')
+        : report?.answer
+          ? '<h3>' +
+            (j.template === 'compose' ? '执行回复' : '复核意见') +
+            '</h3><p class="plain">' +
+            esc(report.answer) +
+            '</p>'
+          : j.template === 'git' && rows?.length
+            ? '<p>' +
+              (rows.length > 1 ? (report.sameCommit ? '提交一致' : '未确认提交一致') : '仅有一端数据') +
+              '</p>' +
+              rows
+                .map(
+                  (d) =>
+                    '<code>' + esc(d.id) + ' · ' + esc(d.branch) + ' · ' + esc(d.head || '无提交') + '</code>'
+                )
+                .join('')
+            : '';
   render(
     'detail',
     '<div class="row"><h2>' +
@@ -896,6 +964,12 @@ function drawDetail(j) {
       esc(j.planHash) +
       '</code></details>'
   );
+  if ($('copy-result'))
+    $('copy-result').onclick = () =>
+      work(async () => {
+        await navigator.clipboard.writeText(report.answer);
+        message('已复制结果', false);
+      }, $('copy-result'));
   $('detail').hidden = !['history', 'home'].includes(page);
 }
 async function showJob(id, focus = false) {
@@ -939,7 +1013,7 @@ async function refresh() {
     $('composer').reset();
     $('scope-note').hidden = false;
   }
-  const change = state?.grantRevision !== data.grantRevision;
+  const change = !state || state.grantRevision !== data.grantRevision || state.version !== data.version;
   state = data;
   if (change) layoutComposer();
   online = true;
@@ -966,41 +1040,66 @@ async function poll() {
     setTimeout(poll, document.hidden ? 15000 : selected ? 2200 : 5000);
   }
 }
+let planning = false,
+  submitting = false;
 function resetPreview() {
   revision++;
   draft = null;
   $('plan').hidden = $('submit-job').hidden = true;
+  if (state) $('instant').hidden = !usesRuntime();
+}
+function usesRuntime() {
+  return Boolean(
+    state?.runtime && ($('template').value === 'runtime' || (!$('template').value && state.runtime.planner))
+  );
 }
 function layoutComposer() {
   const kind = $('template').value;
   $('routing').hidden = !['handoff', 'collaborate', 'release'].includes(kind);
-  $('compose-fields').hidden = kind !== 'compose';
+  const general = usesRuntime();
+  $('run-options').hidden = !general && kind !== 'compose';
+  $('run-options').open = kind === 'compose' || kind === 'runtime';
+  $('options-caption').textContent = general ? '指定节点、会话或附件' : '指定节点或会话';
+  $('runtime-extra').hidden = !general;
+  $('instant').hidden = !general;
+  $('preview').classList.toggle('primary', !general);
+  $('runtime-services').textContent = state?.runtime?.services?.length
+    ? '已登记服务 · ' + state.runtime.services.join('、')
+    : '';
+  $('runtime-services').hidden = !state?.runtime?.services?.length;
+  $('template').options[0].textContent = state?.runtime?.planner ? '自动 · 按目标规划' : '从目标识别流程';
   $('bundle-fields').hidden = $('recipient-field').hidden = kind !== 'release';
   $('context-field').hidden = kind !== 'collaborate' || !admin();
   $('project-field').hidden = kind !== 'git';
   $('file-field').hidden = !['verify', 'handoff', 'release'].includes(kind);
-  $('guidance').textContent =
-    {
-      release:
-        '预览会上传四个文件至控制机。第一端读取源文件和成品，第二端读取预览和成品，第三端批准后仅接收成品。',
-      handoff: '预览会上传附件至控制机。第一端校验，批准后第二端写入收件箱，随后回读核验。',
-      verify: '预览会上传附件至控制机。执行时各在线节点读取同一份附件并比对摘要，不写入收件箱。',
-      collaborate: '仅分析与复核，不负责写入。管理员可逐步批准或批准整单。',
-      compose:
-        '每行一个节点和动作，最多八步。例如“先让 Windows 整理日志，然后让 Mac 复核结果”。智能体会按本地权限执行。跨端结果会传给后续节点。',
-      migrate: state.route
-        ? '仅新增「' +
-          state.route.name +
-          '」 · ' +
-          state.route.source +
-          ' → ' +
-          state.route.destination +
-          '。请勿粘贴凭据。'
-        : '此范围内没有可用的登记路线。',
-      git:
-        '只读已登记的项目。可用 ID · ' +
-        ([...new Set(state.devices.flatMap((d) => d.projects))].join('、') || '暂无'),
-    }[kind] || '先预览设备与步骤。需要写入文件或调用智能体时，另行审批。';
+  $('guidance').textContent = general
+    ? state.runtime.planner && $('planner').value !== 'local'
+      ? '规划模型会收到目标与可用工具，可能计费。只读与隔离计算可直接执行，需本机权限时先停在预览。'
+      : '不调用规划模型。提交后由管理员确认本机执行权限。'
+    : {
+        release:
+          '预览会上传四个文件至控制机。第一端读取源文件和成品，第二端读取预览和成品，第三端批准后仅接收成品。',
+        handoff:
+          !admin() && allowed('inbox')
+            ? '预览时上传附件。确认后第一端校验，第二端写入专用收件箱并回读。'
+            : '预览会上传附件至控制机。第一端校验，批准后第二端写入收件箱，随后回读核验。',
+        verify: '预览会上传附件至控制机。执行时各在线节点读取同一份附件并比对摘要，不写入收件箱。',
+        collaborate: '仅分析与复核，不负责写入。管理员可逐步批准或批准整单。',
+        compose:
+          '每行一个节点和动作，最多八步。例如“先让 Windows 整理日志，然后让 Mac 复核结果”。智能体会按本地权限执行。跨端结果会传给后续节点。',
+        migrate: state.route
+          ? '仅新增「' +
+            state.route.name +
+            '」 · ' +
+            state.route.source +
+            ' → ' +
+            state.route.destination +
+            '。请勿粘贴凭据。'
+          : '此范围内没有可用的登记路线。',
+        git:
+          '只读已登记的项目。可用 ID · ' +
+          ([...new Set(state.devices.flatMap((d) => d.projects))].join('、') || '暂无'),
+      }[kind] || '先预览设备与步骤。需要写入文件或调用智能体时，另行审批。';
 }
 async function upload(id) {
   const file = $(id).files[0];
@@ -1014,11 +1113,32 @@ async function upload(id) {
   }
   return uploadedFiles.get(file);
 }
-async function preview() {
+async function preview(direct = false) {
+  if (planning || submitting) return;
+  planning = true;
+  $('preview').disabled = $('instant').disabled = true;
+  $('planning').hidden = false;
+  $('submit-job').hidden = true;
+  try {
+    await prepare(direct);
+  } finally {
+    planning = false;
+    $('planning').hidden = true;
+    $('preview').disabled = false;
+    $('instant').disabled = !!state?.paused;
+    $('submit-job').hidden = !draft;
+  }
+}
+async function prepare(direct) {
   if (!online) throw new Error('请等待控制机重新连接。');
   const stamp = revision;
   const input = { goal: $('goal').value.trim(), template: $('template').value };
-  if (input.template === 'compose') {
+  if (usesRuntime()) {
+    if (!input.goal) throw Error('请输入希望完成的目标。');
+    if ($('planner').value === 'local') input.planner = 'local';
+    if ($('runtime-file').files.length) input.fileId = await upload('runtime-file');
+  }
+  if (input.template === 'compose' || usesRuntime()) {
     const id = admin() ? $('worker-session').value.trim() : $('bound-session').value;
     const node = $('worker').value || state.policy?.sessions?.find((s) => s.id === id)?.device;
     if (id) input.sessionId = id;
@@ -1035,13 +1155,35 @@ async function preview() {
     input.manifestFileId = await upload('manifest-file');
     input.expectedUnit = $('unit').value;
   }
+  if (stamp !== revision) return;
   const plan = await request('/plans', input);
   if (stamp !== revision) return;
+  if (plan.question) {
+    resetPreview();
+    render(
+      'plan',
+      '<h3>还需要一条信息</h3><p class="plain">' +
+        esc(plan.question) +
+        '</p><small>请在任务目标中补充，尚未派发。</small>'
+    );
+    $('plan').hidden = false;
+    $('plan').scrollIntoView({ block: 'nearest' });
+    return;
+  }
   const idempotencyKey =
     draft?.planHash === plan.planHash
       ? draft.idempotencyKey
       : [...crypto.getRandomValues(new Uint8Array(16))].map((n) => n.toString(16).padStart(2, '0')).join('');
-  draft = { ...input, planHash: plan.planHash, idempotencyKey };
+  draft = {
+    ...(plan.draftId ? { template: 'runtime', draftId: plan.draftId } : input),
+    planHash: plan.planHash,
+    idempotencyKey,
+  };
+  const guarded = plan.steps.some((s) => s.approval);
+  const confirmInbox = plan.steps.some((s) => s.confirm);
+  if (confirmInbox && plan.draftId) draft.confirmInbox = true;
+  $('submit-job').textContent = guarded ? '提交审批' : confirmInbox ? '确认交接原附件' : '确认派发';
+  $('instant').hidden = true;
   render(
     'plan',
     '<div class="row"><h3>' +
@@ -1053,12 +1195,30 @@ async function preview() {
       steps(plan)
   );
   $('plan').hidden = $('submit-job').hidden = false;
-  $('plan').scrollIntoView({ block: 'nearest' });
+  if (direct && !guarded && !confirmInbox) {
+    $('planning').textContent = '正在派发…';
+    try {
+      await dispatch();
+    } finally {
+      $('planning').textContent = '正在生成计划…';
+    }
+  } else $('plan').scrollIntoView({ block: 'nearest' });
 }
 async function dispatch() {
-  if (!draft) return;
+  if (!draft || submitting || state.paused) return;
   const current = draft;
-  const job = await request('/workflows', current);
+  submitting = true;
+  $('submit-job').disabled = true;
+  let job;
+  try {
+    job = await request('/workflows', current);
+  } catch (e) {
+    if (current === draft) $('submit-job').textContent = '重试同一派发';
+    throw e;
+  } finally {
+    submitting = false;
+    $('submit-job').disabled = state.paused;
+  }
   if (current === draft) {
     $('composer').reset();
     resetPreview();
@@ -1079,6 +1239,12 @@ function form(id, button, run) {
   });
 }
 form('composer', 'preview', preview);
+$('instant').onclick = () => work(() => preview(true), $('instant'));
+$('planner').onchange = () => {
+  resetPreview();
+  layoutComposer();
+  $('run-options').open = true;
+};
 $('submit-job').onclick = () => work(dispatch, $('submit-job'));
 $('composer').oninput = resetPreview;
 $('template').onchange = () => {

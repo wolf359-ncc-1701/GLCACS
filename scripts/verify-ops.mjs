@@ -1,4 +1,34 @@
 import { chromium } from 'playwright-core';
+import http from 'node:http';
+const model = http.createServer(async (req, res) => {
+  let text = '';
+  for await (const chunk of req) text += chunk;
+  const goal = JSON.parse(JSON.parse(text).input[0].content).goal;
+  const data = goal.includes('缺参数')
+    ? { question: '请补充输入值' }
+    : goal.includes('编辑器')
+      ? { steps: [{ action: 'agent.execute', target: 'win', instruction: '打开编辑器' }] }
+      : {
+          steps: [
+            { action: 'data.compute', target: 'win', code: 'return [6,9,8].reduce((a,b)=>a+b)' },
+            { action: 'data.compute', target: 'mac', dependsOn: [0], code: 'return input.prior[0]*2' },
+          ],
+        };
+  res.setHeader('content-type', 'application/json');
+  res.end(
+    JSON.stringify({
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: JSON.stringify(data) }],
+        },
+      ],
+    })
+  );
+});
+await new Promise((ok) => model.listen(0, '127.0.0.1', ok));
+model.unref();
 import { createHash } from 'node:crypto';
 import { rig } from '../test/rig.mjs';
 import { promises as fs } from 'node:fs';
@@ -16,6 +46,10 @@ const r = await rig(
   },
   {
     config: {
+      runtimePlanner: {
+        endpoint: 'http://127.0.0.1:' + model.address().port + '/v1/responses',
+        model: 'test/flash',
+      },
       ccSwitchRoute: {
         name: '示例',
         source: 'win',
@@ -36,7 +70,10 @@ const errors = [];
 let browser;
 try {
   for (const id of ['win', 'mac', 'phone'])
-    await r.connect(id, { name: id === 'win' ? 'Windows' : id === 'mac' ? 'Mac' : 'Android' });
+    await r.connect(id, {
+      profiles: { codex: null, agy: null, dsh: { type: 'dsh', token: 'fixture' } },
+      name: id === 'win' ? 'Windows' : id === 'mac' ? 'Mac' : 'Android',
+    });
   browser = await chromium.launch({ channel: process.env.GLCACS_BROWSER || 'msedge', headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, locale: 'zh-CN' });
   page.setDefaultTimeout(7000);
@@ -201,7 +238,41 @@ try {
   await page.waitForSelector('[data-decision="approve"]');
   await page.click('[data-decision="approve"]');
   await expect('#detail', '收件回执与原始文件一致');
+  await open('access');
+  await page.locator('#grants [data-policy]').first().click();
+  await page.locator('#scope-form input[value=runtime]').check();
+  await page.click('#save-scope');
+  await page.locator('#scope-form').waitFor({ state: 'hidden' });
+  await phone.click('#refresh');
+  await phone.waitForSelector('#instant:visible');
+  await phone.fill('#goal', '缺参数');
+  await phone.click('#preview');
+  await phone.locator('#plan').filter({ hasText: '请补充输入值' }).waitFor();
+  assert.equal(await phone.locator('#submit-job').isVisible(), false);
+  await phone.fill('#goal', '让 Windows 打开编辑器');
+  await phone.click('#instant');
+  await phone.locator('#plan').filter({ hasText: '需审批' }).waitFor();
+  assert.ok(await phone.locator('#submit-job').isVisible());
+  assert.ok(!(await phone.locator('#recent').textContent()).includes('编辑器'));
+  await phone.fill('#goal', '先在 Windows 把 6、9、8 加起来，再由 Mac 乘二');
+  await phone.click('#preview');
+  await phone.locator('#plan').filter({ hasText: '隔离计算' }).waitFor();
+  await phone.screenshot({ path: path.join(out, 'mobile-plan.png'), fullPage: true });
+  await phone.click('#submit-job');
+  await phone.locator('#runtime-answer').filter({ hasText: '46' }).waitFor();
+  await phone.locator('#detail .trace summary').first().click();
+  await phone.locator('#detail').filter({ hasText: '取自步骤 1' }).waitFor();
+  await phone.screenshot({ path: path.join(out, 'mobile-runtime.png'), fullPage: true });
+  for (const width of [390, 320, 820]) {
+    await phone.setViewportSize({ width, height: 850 });
+    assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  }
+  await phone.fill('#goal', '换一组输入测试直达派发');
+  await phone.click('#instant');
+  await phone.locator('#detail').filter({ hasText: '换一组输入' }).waitFor();
+  await phone.locator('#runtime-answer').filter({ hasText: '46' }).waitFor();
   await phone.close();
+  model.close();
   await page.goto(r.base + '/');
   await expect('#connection-badge', '3 台在线');
   await page.click('a[href="/ops"]');

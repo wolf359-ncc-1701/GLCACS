@@ -1697,7 +1697,7 @@ export function createControlServer(options = {}) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'1.1.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
+      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'2.0.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
     }
     if (!requireAuth(req, res)) return;
 

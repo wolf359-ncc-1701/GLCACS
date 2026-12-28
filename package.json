@@ -1,6 +1,6 @@
 {
   "name": "glcacs",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "description": "GLCACS control plane and cross-platform agent bridges",
@@ -13,10 +13,13 @@
     "pair:dsh": "node bridge/dsh-pair.mjs",
     "test": "node --test test/*.test.mjs",
     "test:ops": "node scripts/verify-ops.mjs",
-    "check:v1": "npm test && npm run test:ops"
+    "check:v1": "npm test && npm run test:ops",
+    "check:v2": "npm run check:v1"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
     "lucide": "^0.468.0",
+    "quickjs-emscripten-core": "0.32.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {

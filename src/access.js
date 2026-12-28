@@ -1,9 +1,19 @@
-import { requireValue } from './ledger.js';
+import { hash, requireValue } from './ledger.js';
 
 export const sameOwner = (user, item) =>
   user.role === 'admin' || (item.owner === user.id && (item.grantRevision || 1) === (user.revision || 1));
 export const basic = ['briefing', 'hardware', 'collaborate'];
-export const scopes = [...basic, 'git', 'verify', 'handoff', 'compose', 'migrate'];
+export const scopes = [
+  ...basic,
+  'git',
+  'verify',
+  'handoff',
+  'compose',
+  'migrate',
+  'runtime',
+  'network',
+  'inbox',
+];
 export const can = (user, name) =>
   user.role === 'admin' || (user.role === 'operator' && (user.policy?.templates || basic).includes(name));
 export const visible = (user, id) =>
@@ -29,7 +39,9 @@ export function policyFor(policy, nodes) {
       templates.length &&
       templates.length <= scopes.length &&
       templates.every((x) => scopes.includes(x)) &&
-      new Set(templates).size === templates.length,
+      new Set(templates).size === templates.length &&
+      (!templates.includes('network') || templates.includes('runtime')) &&
+      (!templates.includes('inbox') || templates.includes('handoff')),
     'invalid_policy_templates'
   );
   requireValue(
@@ -41,11 +53,17 @@ export function policyFor(policy, nodes) {
           devices.includes(s.device) &&
           ['codex', 'dsh'].includes(s.agent) &&
           sessionKey(s.id) &&
-          templates.includes('compose')
+          (templates.includes('compose') || templates.includes('runtime'))
       ),
     'invalid_policy_sessions'
   );
   return { devices, templates, sessions: sessions.map(({ device, agent, id }) => ({ device, agent, id })) };
+}
+// A delivery can only publish the original upload under an opaque, stable, non-overwriting name.
+export function inboxRights(user, target, file) {
+  if (user.role !== 'operator' || !can(user, 'inbox') || !can(user, 'handoff')) return { approval: true };
+  const inboxId = hash(JSON.stringify([user.id, target, file.fileId, file.sha256])).slice(0, 32);
+  return { approval: false, confirm: true, inboxId };
 }
 export function current(user, db) {
   if (user.role === 'admin') return true;

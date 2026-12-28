@@ -4,6 +4,8 @@ import { Pairing } from './pairing.js';
 import { postWebhook } from './webhook.js';
 import { Workflows } from './workflows.js';
 import { buildPlan } from './plans.js';
+import { Runtime, runtimeView } from './runtime.js';
+import { migrationIntent } from './compose.js';
 import { basic, can, visible, current, policyFor, changePolicy, sameOwner } from './access.js';
 import { parseUploadRequest } from './files.js';
 import { migration, describeRoute } from './ccswitch.js';
@@ -15,6 +17,7 @@ export class Operations {
     this.ledger = new Ledger(deps.dataDir);
     this.startedAt = Date.now();
     this.pairing = new Pairing();
+    this.runtime = new Runtime(deps, this.ledger);
     this.config = deps.config || {};
     this.paused = this.ledger.get('control', 'dispatch')?.paused === true;
     this.flows = new Workflows(this.ledger, {
@@ -38,6 +41,7 @@ export class Operations {
   close() {
     this.stopped = true;
     clearInterval(this.timer);
+    this.runtime.close();
     this.flows.close();
     this.ledger.close();
   }
@@ -115,6 +119,7 @@ export class Operations {
 
   triggers(now = Date.now()) {
     this.pairing.expire(now);
+    this.runtime.prune(now);
     if (this.paused || this.stopped) return;
     const db = this.ledger;
     for (const rule of db.list('rule')) {
@@ -156,7 +161,8 @@ export class Operations {
     const onlineCount = devices.filter((d) => d.online).length;
     const attention = this.ctx.attention().filter((item) => visible(user, item.target));
     return {
-      version: '1.1.0',
+      version: '2.0.0',
+      runtime: runtimeView(user, this.ctx),
       ...(can(user, 'migrate') &&
       this.config.ccSwitchRoute &&
       [this.config.ccSwitchRoute.source, this.config.ccSwitchRoute.destination].every((d) => visible(user, d))
@@ -248,7 +254,11 @@ export class Operations {
     const reply = (value, status = 200) => sendJson(res, status, value);
     const admin = user.role === 'admin';
     if (section === 'uploads' && !key && post) {
-      requireValue(can(user, 'handoff') || can(user, 'verify'), 'insufficient_scope', 403);
+      requireValue(
+        can(user, 'handoff') || can(user, 'verify') || can(user, 'runtime'),
+        'insufficient_scope',
+        403
+      );
       const { files } = await parseUploadRequest(req);
       requireValue(current(user, db), 'grant_expired', 403);
       requireValue(files.length === 1 && files[0].data.length > 0, 'single_upload_required');
@@ -261,7 +271,12 @@ export class Operations {
         requireValue(total + data.length <= 100 * 1024 * 1024, 'upload_quota', 413);
       }
       const file = this.ctx.files.saveBuffer(name, mimeType, data);
-      db.save('uploadOwner', { id: file.fileId, owner: user.id, size: file.size });
+      db.save('uploadOwner', {
+        id: file.fileId,
+        owner: user.id,
+        grantRevision: user.revision || 1,
+        size: file.size,
+      });
       return reply({ files: [file] }, 201);
     }
     const body = post || method === 'PUT' ? await readJsonBody(req, 64000) : {};
@@ -275,8 +290,33 @@ export class Operations {
     }
     requireValue(admin || user.role === 'operator', 'insufficient_scope', 403);
     if (!section && !key && get) return reply(this.snapshot(user));
-    if (section === 'plans' && !key && post) return reply(buildPlan(body, user, db, this.ctx));
+    if (section === 'runtime' && get && !key) {
+      const view = runtimeView(user, this.ctx);
+      requireValue(view, 'insufficient_scope', 403);
+      return reply(view);
+    }
+    if (section === 'plans' && !key && post) {
+      const auto =
+        !body.template &&
+        typeof body.goal === 'string' &&
+        body.goal.trim() &&
+        can(user, 'runtime') &&
+        (!admin || runtimeView(user, this.ctx)?.planner) &&
+        !migrationIntent(body.goal) &&
+        (body.planner ||
+          body.sessionId ||
+          body.fileId ||
+          body.steps ||
+          !/^(?:帮我)?(?:做一次)?(?:三端晨检|硬件巡检)[。！! ]*$/.test(body.goal.trim()));
+      if (body.template === 'runtime' || auto) return reply(await this.runtime.preview(body, user));
+      return reply(buildPlan(body, user, db, this.ctx));
+    }
     if (section === 'workflows') {
+      if (get && key && action === 'wait') {
+        const data = await this.flows.wait(key, user, url.searchParams, res);
+        if (!res.destroyed) return reply(data);
+        return;
+      }
       if (get && !action) {
         if (key) return reply(this.flows.get(key, user));
         const offset = Number(url.searchParams.get('offset') || '0');

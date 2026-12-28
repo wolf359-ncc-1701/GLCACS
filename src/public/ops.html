@@ -87,12 +87,13 @@
                     id="goal"
                     maxlength="3000"
                     rows="3"
-                    placeholder="例如，帮我做一次三端晨检"
+                    placeholder="例如，在 Windows 汇总附件里的销量，再让 Mac 算各区占比"
                   ></textarea>
                 </label>
                 <label
                   >执行流程<select id="template">
-                    <option value="">从目标识别流程</option>
+                    <option value="">自动选择</option>
+                    <option value="runtime">通用委托 · 按目标规划</option>
                     <option value="briefing">三端晨检</option>
                     <option value="hardware">硬件巡检</option>
                     <option value="compose">多步执行 · 节点智能体</option>
@@ -105,11 +106,23 @@
                   </select></label
                 >
                 <small id="scope-note" hidden></small>
-                <div id="compose-fields" class="stack" hidden>
+                <details id="run-options" hidden>
+                  <summary id="options-caption">指定节点、会话或附件</summary>
+                  <div id="compose-fields" class="stack">
                   <label>执行节点<select id="worker"></select></label>
                   <label id="session-field">指定原生会话 ID（留空新建）<input id="worker-session" maxlength="160" autocomplete="off" /></label>
                   <label id="bound-field">授权会话<select id="bound-session"></select></label>
-                </div>
+                  <div id="runtime-extra" class="stack" hidden>
+                    <label>任务附件（可选）<input id="runtime-file" type="file" /></label>
+                    <small>预览时上传至控制机。隔离计算只读取最多 96 KiB 的 UTF-8 文本。其他附件可验件或经批准交给本机智能体。</small>
+                    <small id="runtime-services" hidden></small>
+                    <label>规划方式<select id="planner">
+                      <option value="auto">自动规划</option>
+                      <option value="local">跳过模型规划，申请本机执行</option>
+                    </select></label>
+                  </div>
+                  </div>
+                </details>
                 <div id="routing" class="columns" hidden>
                   <label>第一端<select id="source"></select></label
                   ><label>第二端<select id="destination"></select></label>
@@ -145,7 +158,11 @@
                   </select></label
                 >
                 <small id="guidance">先预览设备与步骤。需要写入文件或调用智能体时，另行审批。</small>
-                <button class="primary" id="preview">预览执行计划</button>
+                <div id="launch">
+                  <button class="primary" id="preview">预览执行计划</button>
+                  <button class="primary" type="button" id="instant" hidden>直接执行</button>
+                </div>
+                <small role="status" id="planning" hidden>正在生成计划…</small>
                 <div id="plan" hidden></div>
                 <button type="button" class="primary" id="submit-job" hidden>确认派发</button>
               </form>
@@ -302,7 +319,7 @@
               <label>允许续接的会话（选填，每行一个）
                 <textarea id="scope-sessions" rows="2" maxlength="3200" placeholder="设备 ID  智能体  会话 ID"></textarea>
               </label>
-              <small>例如 mac codex 会话ID。续接需要勾选多步执行。留空仅允许新建会话。文件会在预览时上传至控制机。配置迁移仅限已登记的路线。智能体按所在设备的本地权限运行。</small>
+              <small>例如 mac codex 会话ID。续接需要勾选通用委托或多步执行。通用委托允许计费规划、隔离计算与已授权只读工具，调用本机智能体仍逐步审批。连通性检查需通用委托，免审批交接需文件交接权限。留空仅允许新建会话。文件会在预览时上传至控制机。配置迁移仅限已登记的路线。智能体按所在设备的本地权限运行。</small>
               <p class="caution">保存后将停止此授权下未完成委托的后续派发。已执行的操作不会撤回。</p>
               <button class="primary" id="save-scope">保存授权范围</button>
             </form>
@@ -321,7 +338,7 @@
           </section>
         </main>
       </div>
-      <footer><span>GLCACS　/　V1.1</span><i></i><span id="link">LOCAL CONTROL</span></footer>
+      <footer><span>GLCACS　/　V2.0</span><i></i><span id="link">LOCAL CONTROL</span></footer>
     </div>
   </body>
 </html>

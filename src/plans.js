@@ -1,11 +1,12 @@
 import { artifact, releaseBundle } from './artifacts.js';
 import { hash, clean, requireValue, sensorName } from './ledger.js';
 
-import { can, visible } from './access.js';
+import { can, visible, inboxRights } from './access.js';
 import { compose, infer, migrationIntent, mentions } from './compose.js';
 import { describeRoute } from './ccswitch.js';
 
 export const templates = {
+  runtime: '通用委托',
   compose: '多步执行',
   migrate: 'ccSwitch 配置迁移',
   rollback: '撤销配置导入',
@@ -51,7 +52,7 @@ export function buildPlan(input, user, db, ctx) {
   const { devices } = ctx.devicesView();
   const template = input.template || infer(goal, devices, phrases);
   requireValue(
-    typeof template === 'string' && Object.hasOwn(templates, template),
+    typeof template === 'string' && template !== 'runtime' && Object.hasOwn(templates, template),
     'choose_workflow_template'
   );
   requireValue(can(user, template), 'insufficient_scope', 403);
@@ -63,10 +64,12 @@ export function buildPlan(input, user, db, ctx) {
   requireValue(Array.isArray(ids) && ids.length <= 4 && (!ids.length || interactive), 'invalid_context');
   requireValue(user.role === 'admin' || !ids.length, 'insufficient_scope', 403);
   if (input.fileId && user.role !== 'admin') {
+    const uploaded = typeof input.fileId === 'string' && db.get('uploadOwner', input.fileId);
     requireValue(
       ['verify', 'handoff'].includes(template) &&
         typeof input.fileId === 'string' &&
-        db.get('uploadOwner', input.fileId)?.owner === user.id,
+        uploaded?.owner === user.id &&
+        (uploaded.grantRevision || 1) === (user.revision || 1),
       'insufficient_scope',
       403
     );
@@ -226,7 +229,7 @@ export function buildPlan(input, user, db, ctx) {
         409
       );
       add('artifact.inspect', src.id);
-      add('inbox.accept', dst.id, { approval: true });
+      add('inbox.accept', dst.id, inboxRights(user, dst.id, file));
       add('inbox.receipt', dst.id);
     } else {
       for (const d of eligible) add('artifact.inspect', d.id, { dependsOn: [] });

@@ -4,19 +4,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { compute, hasCompute } from './isolated.mjs';
+import { checkNetwork } from './network.mjs';
 
 const exec = promisify(execFile);
 const options = { timeout: 6500, maxBuffer: 1024 * 1024, windowsHide: true };
-const names = ['device.health', 'git.inspect', 'artifact.inspect', 'inbox.accept', 'inbox.receipt'];
+const names = [
+  'network.check',
+  'data.compute',
+  'device.health',
+  'git.inspect',
+  'artifact.inspect',
+  'inbox.accept',
+  'inbox.receipt',
+];
 const known = (s, re) => typeof s === 'string' && re.test(s);
 const projectName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
 export function offeredCapabilities(config) {
   const projects = Object.keys(config.projects || {}).filter((id) => projectName.test(id));
   const enabled = config.enabledCapabilities;
   const capabilities = names.filter(
-    (name) => (!enabled || enabled.includes(name)) && (name !== 'git.inspect' || projects.length > 0)
+    (name) =>
+      (!enabled || enabled.includes(name)) &&
+      (name !== 'data.compute' || hasCompute()) &&
+      (name !== 'git.inspect' || projects.length > 0)
   );
-  return { version: '1.1.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
+  return { version: '2.0.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
 }
 
 export function cpuCount(
@@ -155,7 +168,32 @@ function existing(file) {
 }
 
 export async function runCapability(agent, { name, args = {} }) {
-  if (!offeredCapabilities(agent.config).capabilities.includes(name)) throw new Error('Capability unavailable');
+  if (!offeredCapabilities(agent.config).capabilities.includes(name))
+    throw new Error('Capability unavailable');
+  if (name === 'network.check') {
+    only(args, ['host']);
+    return checkNetwork(args.host);
+  }
+  if (name === 'data.compute') {
+    only(args, args.file ? ['code', 'prior', 'file'] : ['code', 'prior']);
+    let text = null;
+    if (args.file) {
+      const { fileId, sha256, size } = args.file;
+      only(args.file, ['fileId', 'sha256', 'size']);
+      if (
+        !known(fileId, /^[a-f0-9]{16}$/) ||
+        !known(sha256, /^[a-f0-9]{64}$/) ||
+        !Number.isSafeInteger(size) ||
+        size < 1 ||
+        size > 98304
+      )
+        throw Error('Invalid input file');
+      const buf = await agent.fetchTaskFileBuffer({ fileId }, { cache: false });
+      if (buf.length !== size || digest(buf).sha256 !== sha256) throw Error('Input digest mismatch');
+      text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    }
+    return compute(args.code, { prior: args.prior, text });
+  }
   if (name === 'device.health') {
     only(args, []);
     const [batteryPercent, systemFreePercent] = await Promise.all([battery(), memoryHeadroom()]);

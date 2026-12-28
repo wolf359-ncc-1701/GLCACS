@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { stageEngine } from './bridge-runtime.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,8 @@ function deviceToken(id) {
   if (!secrets.deviceTokens[id]) throw new Error('Missing individual credential for '+id);
   return secrets.deviceTokens[id];
 }
-const modules=['bridge.mjs','capabilities.mjs','dsh-client.mjs','dsh-pair.mjs','dsh-harness.mjs',
+const engine=stageEngine(fs.mkdtempSync(path.join(outDir,'engine-')));
+const modules=['bridge.mjs','isolated.mjs','network.mjs','capabilities.mjs','dsh-client.mjs','dsh-pair.mjs','dsh-harness.mjs',
   'codex-store.mjs','codex-app-pipe.mjs','opencode-usage.mjs'].map(f=>path.join(root,'bridge',f));
 const sshKey = process.env.GLCACS_SSH_KEY || path.join(os.homedir(), '.ssh', 'glcacs_ed25519');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : 'all';
@@ -78,7 +80,7 @@ if (only === 'all' || only === 'mac') {
 </dict></plist>\n`);
   const macSsh = ['-i', sshKey, '-o', 'BatchMode=yes', 'verity_a@100.76.152.114'];
   run('ssh', [...macSsh, 'mkdir -p ~/.glcacs ~/Library/LaunchAgents && chmod 700 ~/.glcacs']);
-  run('scp', ['-i', sshKey, ...modules, `verity_a@100.76.152.114:${macDir}/`]);
+  run('scp', ['-r', '-i', sshKey, engine, ...modules, `verity_a@100.76.152.114:${macDir}/`]);
   run('scp', ['-i', sshKey, configFile, `verity_a@100.76.152.114:${macDir}/config.json`]);
   run('scp', ['-i', sshKey, plist, `verity_a@100.76.152.114:${macDir}/`]);
   const script = `set -eu
@@ -158,7 +160,7 @@ echo $! > "$DIR/bridge.pid"
   const androidSsh = ['-i', sshKey, '-o', 'BatchMode=yes', '-p', '8022', 'u0_a476@100.116.187.91'];
   const androidScp = ['-i', sshKey, '-P', '8022', '-o', 'BatchMode=yes'];
   run('ssh', [...androidSsh, `mkdir -p ${androidDir} ~/.termux/boot && chmod 700 ${androidDir}`]);
-  run('scp', [...androidScp, ...modules, startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
+  run('scp', [...androidScp, '-r', engine, ...modules, startFile, `u0_a476@100.116.187.91:${androidDir}/`]);
   run('scp', [...androidScp, configFile, `u0_a476@100.116.187.91:${androidDir}/config.json`]);
   const script = `set -eu
 DIR="${androidDir}"

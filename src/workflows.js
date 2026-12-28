@@ -2,6 +2,7 @@ import { hash, clean, requireValue, id } from './ledger.js';
 import { describeRoute } from './ccswitch.js';
 import { usageFor, metrics } from './metrics.js';
 import { buildPlan, validateContext, templates } from './plans.js';
+import { readDraft, runIsolated, runtimeReport, assertRuntimeTarget, priorResults } from './runtime.js';
 
 const closed = new Set(['succeeded', 'failed', 'cancelled', 'timeout']);
 const written = (step) => ['inbox.accept', 'ccswitch.apply', 'ccswitch.rollback'].includes(step.action);
@@ -27,6 +28,7 @@ export class Workflows {
     this.db = db;
     this.ctx = ctx;
     this.busy = new Set();
+    this.watchers = new Set();
     this.stopped = false;
     this.active = new Map();
     this.summaries = new Map();
@@ -49,12 +51,76 @@ export class Workflows {
   close() {
     this.stopped = true;
     clearInterval(this.clock);
+    for (const fn of this.watchers) fn();
   }
   get(key, user) {
     const job = this.active.get(key) || this.db.get('workflow', key);
     requireValue(job, 'not_found', 404);
     requireValue(sameOwner(user, job), 'insufficient_scope', 403);
     return job;
+  }
+  async wait(key, user, query, res) {
+    const after = query.has('afterRevision') ? Number(query.get('afterRevision')) : null;
+    const seconds = Number(query.get('timeoutSec') ?? 20);
+    requireValue(
+      Number.isInteger(seconds) &&
+        seconds >= 1 &&
+        seconds <= 30 &&
+        (after === null || (Number.isSafeInteger(after) && after >= 0)),
+      'invalid_wait'
+    );
+    const job = this.get(key, user);
+    const ready = (j) =>
+      closed.has(j.status) ||
+      j.status === 'unknown' ||
+      j.status === 'waiting_human' ||
+      (after !== null && j.revision > after);
+    let timedOut = false;
+    if (!ready(job)) {
+      requireValue(this.watchers.size < 96, 'too_many_waiters', 429);
+      const ms = Math.min(seconds * 1000, (user.expiresAt || Infinity) - Date.now());
+      await new Promise((resolve) => {
+        const finish = () => {
+          this.watchers.delete(wake);
+          clearTimeout(timer);
+          res.off('close', finish);
+          resolve();
+        };
+        const wake = (j) => {
+          if (!j || (j.id === key && ready(j))) finish();
+        };
+        const timer = setTimeout(
+          () => {
+            timedOut = true;
+            finish();
+          },
+          Math.max(ms, 0)
+        );
+        this.watchers.add(wake);
+        res.once('close', finish);
+        if (res.destroyed) finish();
+      });
+    }
+    requireValue(!this.stopped, 'service_stopping', 503);
+    requireValue(user.role === 'admin' || this.authorized(job), 'grant_expired', 403);
+    const j = this.get(key, user);
+    const report = j.steps.at(-1).result;
+    return {
+      id: key,
+      status: j.status,
+      terminal: closed.has(j.status),
+      revision: j.revision,
+      timedOut,
+      summary: j.summary,
+      progress: j.steps.filter((s) => s.status === 'succeeded').length,
+      total: j.steps.length,
+      waitingFor: j.status === 'waiting_human' ? (j.approval ? 'admin' : 'device') : null,
+      error: j.error || j.steps.find((s) => s.error)?.error || null,
+      answer: report?.answer ?? null,
+      truncated: report?.truncated === true,
+      verified: report?.verified === true,
+      evidence: report?.evidence || [],
+    };
   }
   list(user, offset = 0, limit = 80) {
     const rows = [...this.summaries.values()].filter((j) => sameOwner(user, j));
@@ -77,8 +143,12 @@ export class Workflows {
       return { job: this.get(previous.workflowId, user), duplicate: true };
     }
     requireValue(!this.ctx.paused(), 'dispatch_paused', 409);
-    const plan = buildPlan(body, user, this.db, this.ctx);
-    if (plan.route || plan.template === 'compose')
+    const plan =
+      body.template === 'runtime'
+        ? readDraft(body, user, this.db, this.ctx)
+        : buildPlan(body, user, this.db, this.ctx);
+    if (plan.template === 'runtime') validateContext(plan, this.db, this.ctx.files);
+    if (plan.route || plan.template === 'compose' || plan.steps.some((s) => s.confirm))
       requireValue(body.planHash === plan.planHash, 'plan_changed', 409);
     requireValue(!body.planHash || plan.planHash === body.planHash, 'plan_changed', 409);
     requireValue(
@@ -98,9 +168,10 @@ export class Workflows {
       summary: '计划已保存',
       revision: 1,
       approval: null,
-      steps: plan.steps.map((s) => ({ ...s, status: 'queued', attempts: 0, operationId: id() })),
+      steps: plan.steps.map((s) => ({ ...s, status: 'queued', attempts: 0, operationId: s.inboxId || id() })),
     };
     this.db.transaction(() => {
+      if (plan.template === 'runtime') this.db.remove('draft', plan.draftId);
       this.db.save('submission', { id: index, workflowId: job.id, fingerprint });
       this.db.save('workflow', job);
       this.db.audit(user.id, 'workflow.created', job.id);
@@ -142,6 +213,7 @@ export class Workflows {
     });
     this.summaries.set(j.id, summary(j));
     if (closed.has(next)) this.active.delete(j.id);
+    for (const fn of this.watchers) fn(j);
     if (notice?.delivery.status === 'pending') this.ctx.notify(notice);
   }
   authorized(j) {
@@ -250,6 +322,7 @@ export class Workflows {
     requireValue(!body.scope || ['step', 'plan'].includes(body.scope), 'invalid_approval_scope');
     const approved = { ...j.approval, by: user.id, at: Date.now() };
     if (body.scope === 'plan') {
+      requireValue(j.template !== 'runtime', 'individual_approval_required', 409);
       requireValue(body.planHash === j.planHash && j.approval.planHash === j.planHash, 'plan_changed', 409);
       j.planApproval = {
         ...approved,
@@ -328,11 +401,14 @@ export class Workflows {
         );
       }
       // Independent reads can overlap. Writes and agent turns are serialized.
-      const ready = j.steps.filter(
+      const barrier = j.steps.findIndex((s) => s.status !== 'succeeded' && (s.approval || written(s)));
+      const ready = (barrier < 0 ? j.steps : j.steps.slice(0, barrier + 1)).filter(
         (s) => s.status === 'queued' && s.dependsOn.every((i) => j.steps[i].status === 'succeeded')
       );
       const batch =
-        step.status === 'running' || step.approval ? [step] : ready.filter((s) => !s.approval).slice(0, 3);
+        step.status === 'running' || step.approval || written(step)
+          ? [step]
+          : ready.filter((s) => !s.approval && !written(s)).slice(0, 3);
       requireValue(batch.length, 'invalid_dependencies');
       for (const s of batch) {
         if (s.status !== 'running') {
@@ -438,6 +514,13 @@ export class Workflows {
     const { action, target } = s;
     const ctx = this.ctx;
     if (action.startsWith('report.')) return this.report(j);
+    if (j.template === 'runtime') {
+      if (['data.compute', 'result.compare', 'model.reply'].includes(action)) {
+        if (j.file) validateContext(j, this.db, ctx.files);
+        return runIsolated(j, s, ctx);
+      }
+      if (!agent(s) || (!s.taskId && !s.sentAt)) assertRuntimeTarget(s, ctx);
+    }
     if (agent(s)) return this.runAgent(j, s);
     if (action.startsWith('ccswitch.')) {
       const handler = ctx.migration;
@@ -522,6 +605,22 @@ export class Workflows {
       return { ...payload, verified: true };
     }
     const result = await call(action, s.args);
+    if (action === 'network.check') {
+      const { host, method, sent, received, lossPercent, averageMs, reachable } = result;
+      requireValue(
+        host === s.args.host &&
+          method === 'icmp4' &&
+          sent === 3 &&
+          Number.isInteger(received) &&
+          received >= 0 &&
+          received <= 3 &&
+          reachable === received > 0 &&
+          lossPercent === Math.round(((3 - received) * 1000) / 3) / 10 &&
+          (received ? Number.isFinite(averageMs) && averageMs >= 0 : averageMs === null),
+        'invalid_measurement'
+      );
+      return { host, method, sent, received, lossPercent, averageMs, reachable };
+    }
     if (action === 'device.health') {
       const {
         totalBytes,
@@ -579,9 +678,15 @@ export class Workflows {
     if (!task && !s.sentAt && !s.reconcile) {
       const context = validateContext(j, this.db, this.ctx.files);
       const review = s.action === 'agent.review';
-      const prior = j.steps
-        .slice(0, j.steps.indexOf(s))
-        .map((x) => ({ target: x.target, output: x.result?.answer?.slice(0, 3000) || x.result }));
+      const prior =
+        j.template === 'runtime'
+          ? priorResults(j, s).map((output, i) => ({
+              target: j.steps[s.dependsOn[i]].target,
+              output: JSON.stringify(output).slice(0, 3000),
+            }))
+          : j.steps
+              .slice(0, j.steps.indexOf(s))
+              .map((x) => ({ target: x.target, output: x.result?.answer?.slice(0, 3000) || x.result }));
       const prompt =
         s.action === 'agent.execute'
           ? [
@@ -606,6 +711,7 @@ export class Workflows {
           target: s.target,
           agent: s.agent,
           ...(s.sessionId ? { sessionId: s.sessionId } : {}),
+          ...(j.template === 'runtime' && j.file && s.readsFile ? { files: [j.file.fileId] } : {}),
           prompt,
           idempotencyKey: key,
           timeoutSec: Math.max(5, Math.min(900, Math.floor((j.deadline - Date.now()) / 1000))),
@@ -645,6 +751,7 @@ export class Workflows {
 
   report(j) {
     const rows = j.steps.filter((s) => s.status === 'succeeded');
+    if (j.template === 'runtime') return runtimeReport(rows);
     const devices = rows.map((s) => ({ id: s.target, ...s.result }));
     if (j.template === 'migrate')
       return {
