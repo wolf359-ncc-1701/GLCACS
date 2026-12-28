@@ -5,6 +5,7 @@ import { artifact } from './artifacts.js';
 import { mentions, migrationIntent } from './compose.js';
 import { clean, hash, id, requireValue, sensorName } from './ledger.js';
 import { plannerSettings, propose } from './runtime-model.js';
+import { approvalFor, bindApprovals } from './approvals.js';
 
 const object = (x) => x && typeof x === 'object' && !Array.isArray(x);
 const only = (item, keys, code = 'invalid_proposal') =>
@@ -284,6 +285,7 @@ export class Runtime {
   async preview(input, user) {
     const { ctx, db } = this;
     requireValue(can(user, 'runtime'), 'insufficient_scope', 403);
+    const approvalRevision = approvalFor(db, user).revision;
     only(
       input,
       ['template', 'goal', 'targets', 'sessionId', 'fileId', 'steps', 'planner', 'budgetSec'],
@@ -427,6 +429,8 @@ export class Runtime {
       draftId: id(),
       expiresAt: now + 900000,
     };
+    requireValue(approvalRevision === approvalFor(db, user).revision, 'approval_changed', 409);
+    bindApprovals(plan, user, db, ctx);
     plan.planHash = hash(JSON.stringify(plan));
     db.save('draft', { id: plan.draftId, owner: user.id, expiresAt: plan.expiresAt, plan });
     return plan;
@@ -449,6 +453,10 @@ export function readDraft(body, user, db, ctx) {
   );
   const { planHash, ...rest } = plan;
   requireValue(planHash === body.planHash && hash(JSON.stringify(rest)) === planHash, 'plan_changed', 409);
+  if (plan.autoApprovalRevision) {
+    const mode = approvalFor(db, user);
+    requireValue(mode.enabled && mode.revision === plan.autoApprovalRevision, 'approval_changed', 409);
+  }
   requireValue(
     !plan.steps.some((s) => s.confirm) || body.confirmInbox === true,
     'inbox_confirmation_required',

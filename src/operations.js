@@ -1,6 +1,7 @@
 import { Ledger, requireValue, id, sensorName, hash } from './ledger.js';
 import { dailyDue } from './schedule.js';
 import { Pairing } from './pairing.js';
+import { approvalFor, inboxDigest, setApproval } from './approvals.js';
 import { postWebhook } from './webhook.js';
 import { Workflows } from './workflows.js';
 import { buildPlan } from './plans.js';
@@ -163,6 +164,7 @@ export class Operations {
     return {
       version: '2.0.0',
       runtime: runtimeView(user, this.ctx),
+      autoApproval: approvalFor(db, user),
       ...(can(user, 'migrate') &&
       this.config.ccSwitchRoute &&
       [this.config.ccSwitchRoute.source, this.config.ccSwitchRoute.destination].every((d) => visible(user, d))
@@ -194,7 +196,10 @@ export class Operations {
         ? {
             metrics: this.flows.metrics(),
             costUnit: this.config.costUnit || '',
-            grants: db.list('grant').map(({ digest, ...grant }) => grant),
+            grants: db.list('grant').map(({ digest, ...grant }) => ({
+              ...grant,
+              ...(grant.role === 'operator' ? { autoApproval: approvalFor(db, grant) } : {}),
+            })),
             memory: db.list('memory', 100),
             rules: db.list('rule'),
             audit: db.recentAudit(),
@@ -263,6 +268,8 @@ export class Operations {
       requireValue(current(user, db), 'grant_expired', 403);
       requireValue(files.length === 1 && files[0].data.length > 0, 'single_upload_required');
       const { name, mimeType, data } = files[0];
+      const digest = await inboxDigest(data);
+      requireValue(current(user, db), 'grant_expired', 403);
       if (!admin) {
         const total = db
           .list('uploadOwner')
@@ -276,6 +283,7 @@ export class Operations {
         owner: user.id,
         grantRevision: user.revision || 1,
         size: file.size,
+        inboxDigest: digest,
       });
       return reply({ files: [file] }, 201);
     }
@@ -293,7 +301,7 @@ export class Operations {
     if (section === 'runtime' && get && !key) {
       const view = runtimeView(user, this.ctx);
       requireValue(view, 'insufficient_scope', 403);
-      return reply(view);
+      return reply({ ...view, autoApproval: approvalFor(db, user) });
     }
     if (section === 'plans' && !key && post) {
       const auto =
@@ -352,6 +360,7 @@ export class Operations {
       return reply({ id: key, requested: true });
     }
     requireValue(!action, 'not_found', 404);
+    if (section === 'approvals' && !key && post) return reply(setApproval(db, body));
     if (section === 'metrics' && !key && get) return reply(this.flows.metrics());
     if (section === 'control' && post && !key) return reply(this.setPause(body.paused));
     if (section === 'revoke' && post && !key) return reply(this.revoke(body.deviceId));
@@ -380,7 +389,10 @@ export class Operations {
     if (!key && section === 'rules' && post) return reply(this.rule(body), 201);
     if (key && method === 'DELETE' && ['grants', 'rules'].includes(section)) {
       const removed = db.forget(section.slice(0, -1), key);
-      if (section === 'grants') this.flows.revokeOwner(key);
+      if (section === 'grants') {
+        db.remove('approvalMode', key);
+        this.flows.revokeOwner(key);
+      }
       return reply(removed);
     }
     requireValue(false, 'not_found', 404);

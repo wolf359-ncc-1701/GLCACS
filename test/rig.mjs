@@ -69,8 +69,9 @@ export async function rig(t, options = {}) {
         serverUrl: base.replace('http:', 'ws:') + '/ws/bridge',
         token: secrets.deviceTokens[deviceId],
         deviceId,
-        profiles: { codex: null, agy: null, dsh: null },
         ...overrides,
+        // A partial fixture must never fall back to an installed desktop agent.
+        profiles: { codex: null, agy: null, dsh: null, ...overrides.profiles },
       },
       { baseDir: path.join(dir, deviceId) }
     );

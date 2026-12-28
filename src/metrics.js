@@ -36,6 +36,7 @@ export function metrics(rows) {
     reviewed: reviewed.length,
     falsePositives: reviewed.filter((r) => r.evaluation.outcome === 'false_positive').length,
     approvalCount: rows.reduce((n, r) => n + r.approvalCount, 0),
+    autoApprovalCount: rows.reduce((n, r) => n + (r.autoApprovalCount || 0), 0),
     meanDurationMs: ended.length
       ? Math.round(ended.reduce((n, r) => n + (r.updatedAt - r.createdAt), 0) / ended.length)
       : null,

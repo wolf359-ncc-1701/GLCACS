@@ -4,6 +4,7 @@ import { hash, clean, requireValue, sensorName } from './ledger.js';
 import { can, visible, inboxRights } from './access.js';
 import { compose, infer, migrationIntent, mentions } from './compose.js';
 import { describeRoute } from './ccswitch.js';
+import { bindApprovals } from './approvals.js';
 
 export const templates = {
   runtime: '通用委托',
@@ -248,6 +249,7 @@ export function buildPlan(input, user, db, ctx) {
   };
   if (route) plan.route = route;
   if (bundle) plan.bundle = bundle;
+  bindApprovals(plan, user, db, ctx);
   return { ...plan, planHash: hash(JSON.stringify(plan)) };
 }
 

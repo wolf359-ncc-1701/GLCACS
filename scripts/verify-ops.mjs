@@ -282,6 +282,53 @@ try {
   await phone.click('#instant');
   await phone.locator('#detail').filter({ hasText: '换一组输入' }).waitFor();
   await phone.locator('#runtime-answer').filter({ hasText: '46' }).waitFor();
+  const adminSwitch = page.locator('[data-auto-owner=admin]');
+  const mobileSwitch = page.getByRole('switch', { name: '我的手机 · 帮我批准' });
+  assert.equal(await mobileSwitch.getAttribute('aria-checked'), 'false');
+  await mobileSwitch.click();
+  await mobileSwitch.filter({ hasText: '已开启' }).waitFor();
+  assert.equal(await adminSwitch.getAttribute('aria-checked'), 'false');
+  await adminSwitch.click();
+  await adminSwitch.filter({ hasText: '已开启' }).waitFor();
+  await shot('approval-settings');
+  let calls = 0;
+  r.nodes.get('win').getDshHarness = () => ({
+    async handle(method) {
+      assert.equal(method, 'messages.send');
+      calls++;
+      return { finalAnswer: '模拟检查完成', text: '模拟检查完成', finalAnswerSource: 'dsh', sessionId: 'mock' };
+    },
+  });
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await phone.click('#refresh');
+  await phone.waitForSelector('#auto-note:visible');
+  assert.equal(await phone.locator('[data-auto-owner]').count(), 0);
+  await phone.selectOption('#template', 'runtime');
+  await phone.selectOption('#planner', 'local');
+  await phone.selectOption('#worker', 'win');
+  await phone.fill('#goal', '在 Windows 检查项目结构');
+  await phone.click('#preview');
+  await phone.locator('#plan').filter({ hasText: '自动批准' }).waitFor();
+  assert.equal(calls, 0);
+  await phone.fill('#goal', '在 Windows 检查项目结构并总结');
+  await phone.click('#instant');
+  await phone.locator('#runtime-answer').filter({ hasText: '模拟检查完成' }).waitFor();
+  await phone.locator('#detail .trace summary').first().click();
+  await phone.locator('#detail .step-approval').filter({ hasText: '已自动批准' }).waitFor();
+  assert.equal(calls, 1);
+  await phone.screenshot({ path: path.join(out, 'phone-auto.png'), fullPage: true });
+  await phone.fill('#goal', '检查并删除 Windows 文件');
+  await phone.click('#instant');
+  await phone.locator('#plan').filter({ hasText: '需审批 · 涉及敏感操作' }).waitFor();
+  assert.equal(await phone.locator('#submit-job').textContent(), '提交审批');
+  assert.equal(await phone.locator('[data-decision="approve"]').count(), 0);
+  assert.equal(calls, 1);
+  await mobileSwitch.click();
+  await mobileSwitch.filter({ hasText: '已关闭' }).waitFor();
+  await phone.click('#refresh');
+  await phone.waitForSelector('#auto-note', { state: 'hidden' });
+  assert.equal(await phone.locator('#plan').isVisible(), false);
+  assert.equal(await phone.inputValue('#goal'), '检查并删除 Windows 文件');
   await phone.close();
   model.close();
   await page.goto(r.base + '/');
@@ -302,7 +349,7 @@ try {
   await page.waitForSelector('#login-key:visible');
   assert.deepEqual(errors, []);
   console.log(
-    'PASS: operations UI, 3 isolated bridges, typed intent, approval, transfer, phone grant and 4 viewports.'
+    'PASS: operations UI, 3 isolated bridges, typed intent, scoped automatic and manual approval, transfer, phone grant and 4 viewports.'
   );
 } finally {
   await browser?.close();

@@ -240,3 +240,37 @@ test('explicit device binding and offline model preserve the full goal, using a 
   assert.equal(s.steps[0].sessionId, 'thread-123');
   assert.ok(s.steps[0].approval);
 });
+
+test('the planner cannot grant itself native approval or opt in a preview while processing it', async t => {
+  let release;
+  const gate = new Promise(ok => { release = ok; });
+  const { r, calls } = await server(t, async (_, n) => {
+    if (n === 1) await gate;
+    if (n === 5) return { steps: [{ action: 'agent.execute', target: 'win', instruction: '检查项目', approvalMode: 'auto' }] };
+    return { steps: [{
+      action: 'agent.execute', target: 'win',
+      instruction: n === 3 ? '查看目录后删除旧文件' : '检查项目结构',
+    }] };
+  });
+  const request = { template: 'runtime', goal: '帮我检查 Windows 项目结构' };
+  const old = r.request(plans, request, 'admin', 409);
+  try {
+    await eventually(() => calls.length === 1);
+    await r.request(root + '/approvals', { owner: 'admin', revision: 0, enabled: true });
+  } finally {
+    release();
+  }
+  assert.equal((await old).error.code, 'approval_changed');
+  const ordinary = await r.request(plans, request);
+  assert.equal(ordinary.planner, 'model');
+  assert.equal(ordinary.steps[0].approvalMode, 'auto');
+  const altered = await r.request(plans, request);
+  assert.equal(altered.steps[0].approvalReason, 'sensitive');
+  const ambiguous = await r.request(plans, { ...request, goal: 'Windows 随便弄下' });
+  assert.equal(ambiguous.steps[0].approvalReason, 'uncertain');
+  const injected = await r.request(plans, request);
+  assert.equal(injected.planner, 'fallback');
+  assert.equal(injected.steps[0].approvalReason, 'planner_fallback');
+  assert.equal(calls.length, 5);
+  assert.equal((await r.request(root)).workflows.length, 0);
+});

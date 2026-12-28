@@ -640,6 +640,56 @@ footer,
 }
 #run-options > summary { color: var(--cyan); }
 #planning { color: var(--cyan); }
+#auto-note {
+  color: var(--cyan);
+  border-left: 3px solid var(--cyan);
+  padding-left: 10px;
+}
+#approval-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));
+  gap: 12px;
+}
+.approval-toggle {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 13px 15px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.approval-toggle > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.approval-toggle small {
+  display: block;
+  margin-top: 4px;
+}
+.approval-toggle button {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+}
+.approval-toggle button::before {
+  content: '';
+  width: 26px;
+  height: 14px;
+  border-radius: 12px;
+  background: radial-gradient(circle at 7px 50%, var(--muted) 4px, transparent 5px), var(--line);
+}
+.approval-toggle button[aria-checked="true"] {
+  color: var(--cyan);
+  border-color: var(--cyan);
+}
+.approval-toggle button[aria-checked="true"]::before {
+  background: radial-gradient(circle at 19px 50%, #0b131c 4px, transparent 5px), var(--cyan);
+}
+.step-approval { color: var(--cyan); }
 #runtime-answer {
   border-left: 3px solid var(--cyan);
   padding: 13px 16px;

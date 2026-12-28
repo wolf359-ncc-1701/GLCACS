@@ -110,6 +110,8 @@ const issues = {
   collaboration_needs_goal_and_two_nodes: '请输入目标，自动选端或选定两个不同的节点。',
   approval_invalid: '审批已过期或已被处理，请刷新。',
   plan_changed: '执行条件已变，请重新预览。',
+  approval_changed: '帮我批准设置或授权已更改，请刷新并重新预览。',
+  invalid_approval_setting: '请核对帮我批准设置。',
   file_changed: '文件已变，请重新上传。',
   memory_changed: '记忆已更新，请取消后重新规划。',
   edit_conflict: '这条记忆已更改，请重新打开后编辑。',
@@ -454,8 +456,8 @@ function drawScope() {
   $('scope-note').hidden = admin();
   $('scope-note').textContent = blocked.length
     ? '未授权 · ' + blocked.join('、') + '。请管理员在「访问管理 → 授权记录」编辑范围。'
-    : state.runtime
-      ? '可在授权节点上运行通用委托。敏感操作须由管理员批准。'
+    : state.runtime || state.autoApproval?.enabled
+      ? '仅可在授权范围内操作。敏感操作须由管理员批准。'
       : '文件写入、配置迁移及智能体调用须由管理员批准。';
   $('sample').disabled = !allowed('hardware');
   options('bound-session', [
@@ -519,7 +521,39 @@ $('more-jobs').onclick = () =>
     hasMore = data.hasMore;
     drawHistory();
   }, $('more-jobs'));
+function drawApprovals() {
+  const owners = [
+    { id: 'admin', label: '管理端', autoApproval: state.autoApproval },
+    ...state.grants.filter((g) => g.role === 'operator' && g.expiresAt > state.sampledAt),
+  ];
+  render(
+    'approval-list',
+    owners.map(({ id, label, autoApproval, expiresAt }) => {
+      const note = id === 'admin' ? '管理端发起的委托' : '手机 · ' + time(expiresAt) + ' 到期';
+      const on = autoApproval?.enabled === true;
+      return (
+        '<div class="approval-toggle"><div><strong>' + esc(label) + '</strong><small>' +
+        esc(note) + '</small></div><button type="button" role="switch" aria-checked="' +
+        on + '" aria-label="' + esc(label + ' · 帮我批准') + '" data-auto-owner="' + esc(id) +
+        '"' + (autoApproval ? '' : ' disabled') + '>' + (on ? '已开启' : '已关闭') + '</button></div>'
+      );
+    }).join('')
+  );
+}
+async function toggleApproval(owner) {
+  const grant = owner === 'admin' ? null : state.grants.find((g) => g.id === owner);
+  const mode = owner === 'admin' ? state.autoApproval : grant?.autoApproval;
+  if (!mode) throw new Error(issues.approval_changed);
+  const result = await request('/approvals', {
+    owner, enabled: !mode.enabled, revision: mode.revision,
+    ...(grant ? { grantRevision: grant.revision || 1 } : {}),
+  });
+  await refresh();
+  message((grant?.label || '管理端') + ' · 帮我批准已' + (result.enabled ? '开启' : '关闭'), false);
+  all('[data-auto-owner]').find((el) => el.dataset.autoOwner === owner)?.focus({ preventScroll: true });
+}
 function drawAdmin() {
+  drawApprovals();
   $('toggle-pause').textContent = state.paused ? '恢复派发' : '暂停派发';
   render(
     'bindings',
@@ -552,7 +586,7 @@ function drawAdmin() {
     pair('完成 / 已结束', m.succeeded + ' / ' + m.ended) +
       pair('完整采集或验件', m.complete) +
       pair('误报 / 人工复核', m.falsePositives + ' / ' + m.reviewed) +
-      pair('批准次数', m.approvalCount) +
+      pair('人工 / 自动批准', m.approvalCount + ' / ' + (m.autoApprovalCount || 0)) +
       pair('平均用时', m.meanDurationMs == null ? '—' : (m.meanDurationMs / 1000).toFixed(1) + ' s') +
       pair('已计量 tokens', m.measuredCalls ? m.tokens : '—') +
       pair('估算费用', m.estimatedCost == null ? '—' : m.estimatedCost.toFixed(4) + ' ' + state.costUnit) +
@@ -694,6 +728,27 @@ const describe = {
   'inbox.accept': '写入专用收件箱',
   'inbox.receipt': '回读并核对收件回执',
 };
+const needsReview = (s) => s.approval && s.approvalMode !== 'auto' && !s.approved;
+function reviewReason(reason) {
+  return {
+    sensitive: '涉及敏感操作或文件',
+    sensitive_context: '前序结果可能含敏感内容，需先核对',
+    private_context: '使用已有会话、记忆或交给智能体的附件',
+    protected_action: '超出常规授权范围',
+    planner_fallback: '规划未通过校验',
+    unavailable: '设备、身份或能力无法确认',
+    mode_changed: '帮我批准设置或手机授权已变更',
+    approval_changed: '派发前授权条件发生变化',
+    uncertain: '无法确定是常规操作',
+  }[reason] || '请核对本次操作';
+}
+function stepApproval(s) {
+  if (s.approved?.by === 'policy') return '<small class="step-approval">已自动批准</small>';
+  if (s.approved) return '<small>已人工批准</small>';
+  if (s.approvalMode === 'manual') return '<small class="caution">需审批 · ' + esc(reviewReason(s.approvalReason)) + '</small>';
+  if (s.approvalMode === 'auto') return '<small class="step-approval">自动批准 · 派发前复查</small>';
+  return '';
+}
 function steps(plan) {
   return (
     '<ol class="steps">' +
@@ -716,13 +771,14 @@ function steps(plan) {
           '</div><div><div class="row"><strong>' +
           esc(label) +
           '</strong>' +
-          (s.status ? status(s.status) : s.approval ? status('需审批') : '') +
+          (s.status ? status(s.status) : s.approval && !s.approvalMode ? status('需审批') : '') +
           '</div><code>' +
           esc(s.target) +
           (s.agent ? ' / ' + esc(s.agent) : '') +
           ' · ' +
           esc(s.action) +
           '</code>' +
+          stepApproval(s) +
           (plan.template === 'runtime' && s.dependsOn.length && !s.action.startsWith('report.')
             ? '<small>取自步骤 ' + s.dependsOn.map((i) => i + 1).join('、') + '</small>'
             : '') +
@@ -760,9 +816,11 @@ function references(p) {
       (p.id
         ? ''
         : '<p>' +
-          (p.steps.some((s) => s.approval)
-            ? '需要本机权限。提交后由管理员逐步审批。'
-            : '确认后可直接执行。') +
+          (p.steps.some(needsReview)
+            ? '有步骤需要管理员确认，提交后会在对应步骤暂停。'
+            : p.steps.some((s) => s.approvalMode === 'auto')
+              ? '帮我批准已开启。提交后按步骤复查并自动批准。'
+              : '确认后可直接执行。') +
           ' 预览有效至 ' +
           time(p.expiresAt) +
           '</p>') +
@@ -861,7 +919,8 @@ function showDecision(j) {
         : '')
     );
   const cancel = action('cancel', '停止后续步骤', 'danger');
-  if (!a || !admin()) return '<div class="actions">' + cancel + '</div>';
+  const why = a?.reason ? '<p class="caution">等待管理员确认 · ' + esc(reviewReason(a.reason)) + '</p>' : '';
+  if (!a || !admin()) return why + '<div class="actions">' + cancel + '</div>';
   const agent = a.action.startsWith('agent.');
   const draft =
     a.action === 'agent.review'
@@ -876,7 +935,7 @@ function showDecision(j) {
     )
     .join('');
   return (
-    '<article class="approval"><h3>确认本次操作</h3><p><strong>' +
+    '<article class="approval"><h3>确认本次操作</h3>' + why + '<p><strong>' +
     esc(a.target) +
     ' / ' +
     esc(a.action) +
@@ -897,7 +956,7 @@ function showDecision(j) {
     esc(a.operationId) +
     '</code><div class="actions">' +
     action('approve', '批准本次操作', 'approve') +
-    (j.template !== 'runtime' && j.steps.filter((s) => s.approval && !s.approved).length > 1
+    (j.template !== 'runtime' && !j.autoApprovalRevision && j.steps.filter(needsReview).length > 1
       ? action('plan', '批准整单 · 含后续步骤')
       : '') +
     action('reject', '拒绝并结束') +
@@ -1013,7 +1072,9 @@ async function refresh() {
     $('composer').reset();
     $('scope-note').hidden = false;
   }
-  const change = !state || state.grantRevision !== data.grantRevision || state.version !== data.version;
+  const modeChanged = state && state.autoApproval?.revision !== data.autoApproval?.revision;
+  if (modeChanged) resetPreview();
+  const change = !state || modeChanged || state.grantRevision !== data.grantRevision || state.version !== data.version;
   state = data;
   if (change) layoutComposer();
   online = true;
@@ -1046,12 +1107,16 @@ function resetPreview() {
   revision++;
   draft = null;
   $('plan').hidden = $('submit-job').hidden = true;
-  if (state) $('instant').hidden = !usesRuntime();
+  if (state) $('instant').hidden = !canInstant();
 }
 function usesRuntime() {
   return Boolean(
     state?.runtime && ($('template').value === 'runtime' || (!$('template').value && state.runtime.planner))
   );
+}
+function canInstant() {
+  return usesRuntime() || (state?.autoApproval?.enabled &&
+    ['', 'compose', 'collaborate', 'handoff'].includes($('template').value));
 }
 function layoutComposer() {
   const kind = $('template').value;
@@ -1061,8 +1126,13 @@ function layoutComposer() {
   $('run-options').open = kind === 'compose' || kind === 'runtime';
   $('options-caption').textContent = general ? '指定节点、会话或附件' : '指定节点或会话';
   $('runtime-extra').hidden = !general;
-  $('instant').hidden = !general;
-  $('preview').classList.toggle('primary', !general);
+  const auto = state?.autoApproval?.enabled === true;
+  $('auto-note').hidden = !auto;
+  $('auto-note').textContent = auto
+    ? '帮我批准已开启 · 常规步骤自动批准，敏感操作由管理员确认。智能体可能修改文件或产生费用。'
+    : '';
+  $('instant').hidden = !canInstant() || !!draft;
+  $('preview').classList.toggle('primary', !canInstant());
   $('runtime-services').textContent = state?.runtime?.services?.length
     ? '已登记服务 · ' + state.runtime.services.join('、')
     : '';
@@ -1074,17 +1144,19 @@ function layoutComposer() {
   $('file-field').hidden = !['verify', 'handoff', 'release'].includes(kind);
   $('guidance').textContent = general
     ? state.runtime.planner && $('planner').value !== 'local'
-      ? '规划模型会收到目标与可用工具，可能计费。只读与隔离计算可直接执行，需本机权限时先停在预览。'
-      : '不调用规划模型。提交后由管理员确认本机执行权限。'
+      ? '规划模型会收到目标与可用工具，可能计费。' + (auto ? '需要审批时先停在预览。' : '只读与隔离计算可直接执行，需本机权限时先停在预览。')
+      : auto ? '不调用规划模型。需要审批时先停在预览。' : '不调用规划模型。提交后由管理员确认本机执行权限。'
     : {
         release:
           '预览会上传四个文件至控制机。第一端读取源文件和成品，第二端读取预览和成品，第三端批准后仅接收成品。',
         handoff:
-          !admin() && allowed('inbox')
+          auto && allowed('inbox')
+            ? '预览时上传原件。直接执行会校验并写入目标专用收件箱，随后回读。不覆盖、不打开。'
+            : !admin() && allowed('inbox')
             ? '预览时上传附件。确认后第一端校验，第二端写入专用收件箱并回读。'
             : '预览会上传附件至控制机。第一端校验，批准后第二端写入收件箱，随后回读核验。',
         verify: '预览会上传附件至控制机。执行时各在线节点读取同一份附件并比对摘要，不写入收件箱。',
-        collaborate: '仅分析与复核，不负责写入。管理员可逐步批准或批准整单。',
+        collaborate: auto ? '仅分析与复核。初稿会交给第二端复核，含敏感信息时暂停。' : '仅分析与复核，不负责写入。管理员可逐步批准或批准整单。',
         compose:
           '每行一个节点和动作，最多八步。例如“先让 Windows 整理日志，然后让 Mac 复核结果”。智能体会按本地权限执行。跨端结果会传给后续节点。',
         migrate: state.route
@@ -1099,7 +1171,7 @@ function layoutComposer() {
         git:
           '只读已登记的项目。可用 ID · ' +
           ([...new Set(state.devices.flatMap((d) => d.projects))].join('、') || '暂无'),
-      }[kind] || '先预览设备与步骤。需要写入文件或调用智能体时，另行审批。';
+      }[kind] || (auto ? '直接执行会先检查计划，需要审批时停在预览。' : '先预览设备与步骤。需要写入文件或调用智能体时，另行审批。');
 }
 async function upload(id) {
   const file = $(id).files[0];
@@ -1179,7 +1251,7 @@ async function prepare(direct) {
     planHash: plan.planHash,
     idempotencyKey,
   };
-  const guarded = plan.steps.some((s) => s.approval);
+  const guarded = plan.steps.some(needsReview);
   const confirmInbox = plan.steps.some((s) => s.confirm);
   if (confirmInbox && plan.draftId) draft.confirmInbox = true;
   $('submit-job').textContent = guarded ? '提交审批' : confirmInbox ? '确认交接原附件' : '确认派发';
@@ -1384,6 +1456,7 @@ document.addEventListener('click', (e) => {
   if (!button) return;
   const d = button.dataset;
   if (d.page) return changeScreen(d.page);
+  if (d.autoOwner && admin()) return work(() => toggleApproval(d.autoOwner), button);
   if (d.policy) return showScope(state.grants.find((g) => g.id === d.policy));
   if (d.undo)
     return work(async () => {
