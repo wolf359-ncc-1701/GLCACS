@@ -46,8 +46,13 @@ h4 { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   border: 0;
 }
 .topbar {
+  --surface: #05090e;
+  --surface-subtle: #172938;
+  --ink: #dcebf4;
+  --border: #314654;
   height: 54px;
   padding: 0 22px;
+  color: var(--ink);
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
@@ -60,9 +65,13 @@ h4 { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   align-items: center;
   gap: 10px;
 }
-.brand strong { font-size: 16px; }
-.brand > svg { color: var(--accent); width: 19px; height: 19px; }
-.brand-sub, .muted { color: var(--muted); font-size: 12px; }
+.brand { min-width: 0; }
+.brand img { display: block; min-width: 0; height: auto; }
+.brand a { display: inline-flex; align-items: center; min-height: 32px; text-decoration: none; }
+.topbar-status, .brand a { flex: none; }
+.topbar :focus-visible { outline: 2px solid #67caf0; outline-offset: 2px; }
+.topbar .status-pill.online { color: #8ce4bf; background: #10352d; }
+.muted { color: var(--muted); font-size: 12px; }
 .layout {
   max-width: 1480px;
   margin: 0 auto;
@@ -333,10 +342,13 @@ pre {
 }
 @media (max-width: 760px) {
   .topbar { padding: 0 14px; }
-  .brand-sub { display: none; }
   .layout { grid-template-columns: 1fr; }
   .detail-meta { grid-template-columns: 1fr; }
   .output-block pre { min-height: 300px; }
+}
+@media (max-width: 420px) {
+  .topbar { padding: 0 9px; }
+  .topbar, .brand, .topbar-status { gap: 6px; }
 }
 .session-controls { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
 .session-subhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; }

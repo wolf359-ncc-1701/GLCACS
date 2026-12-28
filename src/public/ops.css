@@ -250,20 +250,10 @@ header {
   font-size: 17px;
   letter-spacing: 0.05em;
 }
-.brand b {
-  font: 600 35px/1 var(--display);
-  letter-spacing: 0.025em;
-  color: var(--cyan);
-  margin: -4px 4px 0 0;
-}
-.crest {
-  font: 600 21px/36px var(--display);
-  color: #081622;
-  border-radius: 25px 4px 4px 25px;
-  background: var(--cyan);
-  width: 60px;
-  text-align: right;
-  padding-right: 10px;
+.brand img {
+  display: block;
+  height: auto;
+  max-width: 100%;
 }
 .toprail {
   gap: 6px;
@@ -826,7 +816,7 @@ footer i {
     font-size: 14px;
     padding: 8px 12px;
   }
-  .brand span:last-child {
+  .brand span {
     display: none;
   }
   .railbottom {
@@ -935,22 +925,16 @@ option:disabled {
     padding: 15px 13px;
   }
   header {
-    flex-wrap: wrap;
     gap: 8px;
     margin-bottom: 12px;
   }
   .brand {
-    gap: 7px;
-  }
-  .crest {
-    font-size: 16px;
-    line-height: 29px;
-    width: 42px;
-  }
-  .brand b {
-    font-size: 28px;
+    min-width: 0;
+    width: 135px;
   }
   .session {
+    flex: none;
+    white-space: nowrap;
     gap: 4px;
   }
   .session button,
@@ -1081,15 +1065,6 @@ option:disabled {
   header {
     justify-content: space-between;
   }
-  .brand b {
-    font-size: 25px;
-  }
-  .crest {
-    width: 32px;
-    font-size: 14px;
-    padding-right: 6px;
-    line-height: 26px;
-  }
   #logout {
     padding-right: 10px;
   }
@@ -1115,12 +1090,6 @@ option:disabled {
 @media (max-width: 365px) {
   .chrome {
     padding: 12px 9px;
-  }
-  .crest {
-    display: none;
-  }
-  .brand b {
-    font-size: 23px;
   }
   nav b {
     display: none;

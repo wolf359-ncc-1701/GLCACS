@@ -35,6 +35,15 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 
+async function checkWordmark(page) {
+  const logo = page.getByRole('img', { name: 'GLCACS', exact: true });
+  await logo.evaluate((img) => img.decode());
+  const box = await logo.boundingBox();
+  assert.ok(box && box.width >= 72 && Math.abs(box.width / box.height - 4.5) < 0.03);
+  const action = await page.locator('header :is(a, button):visible').first().boundingBox();
+  assert.ok(action && box.x + box.width < action.x);
+}
+
 const out = path.resolve(process.env.GLCACS_SCREENSHOTS || 'runtime/screenshots/v1');
 await fs.mkdir(out, { recursive: true });
 let cleanup;
@@ -177,6 +186,7 @@ try {
   assert.ok(token.length > 32);
   for (const width of [390, 320, 820, 1280]) {
     await page.setViewportSize({ width, height: 850 });
+    await checkWordmark(page);
     for (const section of ['home', 'history', 'memory', 'hardware', 'rules', 'access']) {
       await open(section);
       assert.equal(
@@ -265,6 +275,7 @@ try {
   await phone.screenshot({ path: path.join(out, 'mobile-runtime.png'), fullPage: true });
   for (const width of [390, 320, 820]) {
     await phone.setViewportSize({ width, height: 850 });
+    await checkWordmark(phone);
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   }
   await phone.fill('#goal', '换一组输入测试直达派发');
@@ -275,6 +286,10 @@ try {
   model.close();
   await page.goto(r.base + '/');
   await expect('#connection-badge', '3 台在线');
+  for (const width of [320, 390, 820, 1280]) {
+    await page.setViewportSize({ width, height: 850 });
+    await checkWordmark(page);
+  }
   await page.click('a[href="/ops"]');
   await expect('#nodes', 'Windows');
   assert.ok(await page.locator('#legacy').isVisible());
