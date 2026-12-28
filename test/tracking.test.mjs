@@ -68,7 +68,10 @@ test('DSH harness dispatch is tracked once, preserves native steer and only retu
     idempotencyKey: 'dsh-send',
     waitSec: 3,
   };
-  const [a, b] = await Promise.all([r.request('harness/messages', body), r.request('harness/messages', body)]);
+  const [a, b] = await Promise.all([
+    r.request('harness/messages', body),
+    r.request('harness/messages', body),
+  ]);
   assert.ok(a.taskId);
   assert.equal(a.taskId, b.taskId);
   assert.equal(a.sessionId, 'phone-session');
@@ -156,6 +159,39 @@ test('trusted agent collaboration waits for two approvals, pins context and retu
   assert.match(JSON.stringify(b[0].content), /answer-mac/);
   assert.equal(result.steps[2].result.answer, 'answer-phone');
   assert.ok(result.steps[0].taskId !== result.steps[1].taskId);
+});
+
+test('multi-step execution crosses real bridge protocol with one approval and a pinned DSH session', async (t) => {
+  const r = await rig(t),
+    a = [],
+    b = [];
+  await dsh(r, 'mac', a);
+  await dsh(r, 'phone', b);
+  const goals = [
+    { goal: '先让 Mac 生成测试清单，然后让 Android 整理摘要' },
+    { template: 'compose', targets: ['mac'], goal: '续接审阅', sessionId: 'pinned-thread' },
+  ];
+  for (const input of goals) {
+    const p = await r.request('v1/ops/plans', input);
+    const j = await r.request(
+      'v1/ops/workflows',
+      { ...input, planHash: p.planHash, idempotencyKey: p.planHash },
+      'admin',
+      201
+    );
+    const url = 'v1/ops/workflows/' + j.id;
+    const approval = await eventually(async () => (await r.request(url)).approval);
+    await r.request(url + '/approve', { approvalId: approval.id, scope: 'plan', planHash: p.planHash });
+    const done = await eventually(async () => {
+      const v = await r.request(url);
+      return ['succeeded', 'failed'].includes(v.status) && v;
+    });
+    assert.equal(done.status, 'succeeded');
+    if (input.sessionId) assert.equal(a.at(-1).sessionId, input.sessionId);
+  }
+  assert.equal(a.length, 2);
+  assert.equal(b.length, 1);
+  assert.match(JSON.stringify(b[0].content), /answer-mac/);
 });
 
 test('an accepted turn with observable effects cannot be replayed after a 502', async (t) => {

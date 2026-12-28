@@ -95,13 +95,21 @@
                     <option value="">从目标识别流程</option>
                     <option value="briefing">三端晨检</option>
                     <option value="hardware">硬件巡检</option>
-                    <option value="git" data-admin>Git 项目对照</option>
-                    <option value="verify" data-admin>跨端文件校验</option>
-                    <option value="handoff" data-admin>文件交接到收件箱</option>
+                    <option value="compose">多步执行 · 节点智能体</option>
+                    <option value="migrate">ccSwitch 配置迁移</option>
+                    <option value="git">Git 项目对照</option>
+                    <option value="verify">跨端文件校验</option>
+                    <option value="handoff">文件交接到收件箱</option>
                     <option value="release" data-admin>三端交付与清单核验</option>
                     <option value="collaborate">双智能体协作与复核</option>
                   </select></label
                 >
+                <small id="scope-note" hidden></small>
+                <div id="compose-fields" class="stack" hidden>
+                  <label>执行节点<select id="worker"></select></label>
+                  <label id="session-field">指定原生会话 ID（留空新建）<input id="worker-session" maxlength="160" autocomplete="off" /></label>
+                  <label id="bound-field">授权会话<select id="bound-session"></select></label>
+                </div>
                 <div id="routing" class="columns" hidden>
                   <label>第一端<select id="source"></select></label
                   ><label>第二端<select id="destination"></select></label>
@@ -238,7 +246,7 @@
             <form class="panel stack pairing" id="pair-form">
               <h2>手机配对</h2>
               <small
-                >在目标浏览器打开本页，选择「手机配对」。只输入自己正在操作的设备显示的数字码。批准后该浏览器可巡检和申请协作，不可审批或操作终端。</small
+                >在目标浏览器打开本页，选择「手机配对」。只输入自己正在操作的设备显示的数字码。初次配对只允许巡检与申请协作。配对后可在「授权记录」编辑设备、流程和会话。</small
               >
               <div class="pair-line">
                 <label
@@ -270,7 +278,7 @@
                 <label>授权名称<input id="grant-label" maxlength="48" required placeholder="我的手机" /></label>
                 <label id="grant-sensor-field" hidden>传感器 ID<input id="grant-sensor" maxlength="48" /></label>
                 <label>时长（小时）<input id="hours" type="number" min="1" max="168" value="24" required /></label>
-                <small>手机可查看设备和遥测，发起巡检或申请协作。审批、终端、记忆与文件由管理员控制。</small>
+                <small>手机默认只可巡检和申请协作。签发后可编辑范围。管理员保留审批权。</small>
                 <button class="primary" id="issue-grant">签发授权</button>
                 <div id="issued" hidden>
                   <label
@@ -287,6 +295,17 @@
                 <div id="grants"></div>
               </div>
             </div>
+            <form id="scope-form" class="panel stack" hidden>
+              <div class="row"><h2 id="scope-title">编辑授权</h2><button type="button" id="close-scope">取消</button></div>
+              <fieldset><legend>可见设备</legend><div id="scope-devices" class="scope-grid"></div></fieldset>
+              <fieldset><legend>可申请的流程</legend><div id="scope-templates" class="scope-grid"></div></fieldset>
+              <label>允许续接的会话（选填，每行一个）
+                <textarea id="scope-sessions" rows="2" maxlength="3200" placeholder="设备 ID  智能体  会话 ID"></textarea>
+              </label>
+              <small>例如 mac codex 会话ID。续接需要勾选多步执行。留空仅允许新建会话。文件会在预览时上传至控制机。配置迁移仅限已登记的路线。智能体按所在设备的本地权限运行。</small>
+              <p class="caution">保存后将停止此授权下未完成委托的后续派发。已执行的操作不会撤回。</p>
+              <button class="primary" id="save-scope">保存授权范围</button>
+            </form>
             <div class="panel">
               <div class="row">
                 <h2>设备与派发</h2>
@@ -302,7 +321,7 @@
           </section>
         </main>
       </div>
-      <footer><span>GLCACS　/　V1.0</span><i></i><span id="link">LOCAL CONTROL</span></footer>
+      <footer><span>GLCACS　/　V1.1</span><i></i><span id="link">LOCAL CONTROL</span></footer>
     </div>
   </body>
 </html>

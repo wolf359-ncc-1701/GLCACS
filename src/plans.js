@@ -1,7 +1,14 @@
 import { artifact, releaseBundle } from './artifacts.js';
 import { hash, clean, requireValue, sensorName } from './ledger.js';
 
+import { can, visible } from './access.js';
+import { compose, infer, migrationIntent, mentions } from './compose.js';
+import { describeRoute } from './ccswitch.js';
+
 export const templates = {
+  compose: '多步执行',
+  migrate: 'ccSwitch 配置迁移',
+  rollback: '撤销配置导入',
   briefing: '三端晨检',
   hardware: '硬件巡检',
   git: '项目对照',
@@ -31,7 +38,9 @@ export function buildPlan(input, user, db, ctx) {
     'planHash',
     'idempotencyKey',
     'budgetSec',
+    'sessionId',
   ];
+  if (input.template === 'rollback') allowed.push('previousId');
   if (input.template === 'release')
     allowed.push('sourceFileId', 'previewFileId', 'manifestFileId', 'expectedUnit');
   requireValue(
@@ -39,20 +48,31 @@ export function buildPlan(input, user, db, ctx) {
     'unknown_plan_parameter'
   );
   const goal = clean(input.goal || '', 3000, true);
-  const template = input.template || phrases.find(([, p]) => p.test(goal))?.[0];
-  requireValue(typeof template === 'string' && Object.hasOwn(templates, template), 'choose_workflow_template');
+  const { devices } = ctx.devicesView();
+  const template = input.template || infer(goal, devices, phrases);
+  requireValue(
+    typeof template === 'string' && Object.hasOwn(templates, template),
+    'choose_workflow_template'
+  );
+  requireValue(can(user, template), 'insufficient_scope', 403);
+  requireValue(!migrationIntent(goal) || template === 'migrate', 'use_migration_adapter');
+  requireValue(!input.sessionId || template === 'compose', 'invalid_session_target');
   const diagnostic = ['briefing', 'hardware'].includes(template);
   const interactive = template === 'collaborate';
   const ids = input.memoryIds || [];
   requireValue(Array.isArray(ids) && ids.length <= 4 && (!ids.length || interactive), 'invalid_context');
-  requireValue(
-    user.role === 'admin' || ((diagnostic || interactive) && !ids.length && !input.fileId),
-    'insufficient_scope',
-    403
-  );
+  requireValue(user.role === 'admin' || !ids.length, 'insufficient_scope', 403);
+  if (input.fileId && user.role !== 'admin') {
+    requireValue(
+      ['verify', 'handoff'].includes(template) &&
+        typeof input.fileId === 'string' &&
+        db.get('uploadOwner', input.fileId)?.owner === user.id,
+      'insufficient_scope',
+      403
+    );
+  }
   const budgetSec = input.budgetSec ?? (interactive ? 3600 : 1800);
   requireValue(Number.isInteger(budgetSec) && budgetSec >= 30 && budgetSec <= 86400, 'invalid_budget');
-  const { devices } = ctx.devicesView();
   const requested = input.targets || [];
   requireValue(
     Array.isArray(requested) &&
@@ -60,7 +80,14 @@ export function buildPlan(input, user, db, ctx) {
       requested.every((x) => typeof x === 'string' && devices.some((d) => d.id === x)),
     'invalid_targets'
   );
-  const pool = requested.length ? requested.map((key) => devices.find((d) => d.id === key)) : devices;
+  requireValue(
+    requested.every((id) => visible(user, id)),
+    'insufficient_scope',
+    403
+  );
+  const pool = requested.length
+    ? requested.map((key) => devices.find((d) => d.id === key))
+    : devices.filter((d) => visible(user, d.id));
   const available = (d, name) => d.online && d.capabilities.includes(name);
   const memory = ids.map((key) => {
     requireValue(typeof key === 'string', 'invalid_memory');
@@ -74,8 +101,66 @@ export function buildPlan(input, user, db, ctx) {
     steps.push({ action, target, dependsOn: ordinal ? [ordinal - 1] : [], ...options });
   }
   const unavailable = [];
-  let file, bundle;
-  if (diagnostic || template === 'git') {
+  let file, bundle, route;
+  if (template === 'migrate' || template === 'rollback') {
+    requireValue(ctx.config?.ccSwitchRoute, 'migration_unconfigured', 409);
+    route = describeRoute(ctx.config.ccSwitchRoute);
+    const { source, destination, name } = route;
+    requireValue(
+      source !== destination && [source, destination].every((n) => visible(user, n)),
+      'insufficient_scope',
+      403
+    );
+    requireValue(
+      [source, destination].every((n) =>
+        devices.some((d) => d.id === n && d.online && d.identity === 'individual')
+      ),
+      'migration_requires_nodes',
+      409
+    );
+    requireValue(
+      !requested.length ||
+        (requested.length === 2 && requested[0] === source && requested[1] === destination),
+      'route_mismatch'
+    );
+    if (template === 'migrate') {
+      const [left, right] = goal.split(/到|至|→|->|\bto\b/i);
+      requireValue(
+        !goal ||
+          (goal.toLowerCase().includes(name.toLowerCase()) &&
+            !(
+              right &&
+              (mentions(left, devices).some((d) => d.id !== source) ||
+                mentions(right, devices).some((d) => d.id !== destination))
+            ) &&
+            !/切换|启用|替换|覆盖|删除|激活|activate|switch to|overwrite/i.test(goal)),
+        'route_mismatch'
+      );
+      add('ccswitch.inspect', source);
+      add('ccswitch.apply', destination, { approval: true });
+      add('ccswitch.verify', destination);
+    } else {
+      requireValue(
+        typeof input.previousId === 'string' && /^[0-9a-f]{32}$/.test(input.previousId),
+        'invalid_operation'
+      );
+      const prior = db.get('workflow', input.previousId);
+      const original = prior?.steps.find((s) => s.action === 'ccswitch.apply' && s.status === 'succeeded');
+      requireValue(
+        prior?.template === 'migrate' && original && prior.route.binding === route.binding,
+        'invalid_operation',
+        409
+      );
+      add('ccswitch.rollback', destination, {
+        approval: true,
+        originalId: original.operationId,
+        previousId: prior.id,
+      });
+    }
+    add('report.' + template, 'control');
+  } else if (template === 'compose') {
+    compose(input, goal, user, devices, requested, add);
+  } else if (diagnostic || template === 'git') {
     const op = diagnostic ? 'device.health' : 'git.inspect';
     if (!diagnostic) requireValue(sensorName(input.projectId), 'invalid_project_id');
     for (const device of pool) {
@@ -88,12 +173,16 @@ export function buildPlan(input, user, db, ctx) {
     if (!diagnostic) requireValue(steps.length, 'no_registered_project', 409);
     add('report.' + template, 'control', { dependsOn: steps.map((s, i) => i) });
   } else if (interactive) {
-    requireValue(goal && (!requested.length || requested.length === 2), 'collaboration_needs_goal_and_two_nodes');
+    requireValue(
+      goal && (!requested.length || requested.length === 2),
+      'collaboration_needs_goal_and_two_nodes'
+    );
     const workers = pool
       .map((d) => ({
         target: d.id,
         profile:
-          d.online && d.profiles.find((p) => ['codex', 'dsh'].includes(p.name) && (p.available || p.pipeAlive)),
+          d.online &&
+          d.profiles.find((p) => ['codex', 'dsh'].includes(p.name) && (p.available || p.pipeAlive)),
       }))
       .filter((w) => w.profile);
     requireValue(workers.length >= 2, 'need_two_agents', 409);
@@ -146,6 +235,7 @@ export function buildPlan(input, user, db, ctx) {
   }
   const plan = {
     template,
+    ...(user.role === 'operator' ? { grantRevision: user.revision || 1 } : {}),
     goal: goal || templates[template],
     budgetSec,
     steps,
@@ -153,6 +243,7 @@ export function buildPlan(input, user, db, ctx) {
     memory,
     file: file || null,
   };
+  if (route) plan.route = route;
   if (bundle) plan.bundle = bundle;
   return { ...plan, planHash: hash(JSON.stringify(plan)) };
 }

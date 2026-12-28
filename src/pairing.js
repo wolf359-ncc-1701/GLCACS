@@ -24,12 +24,12 @@ export class Pairing {
   expire(now = Date.now()) {
     for (const [key, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(key);
   }
-  approve({ code, label, hours }, db) {
+  approve({ code, label, hours, policy }, db) {
     this.expire();
     const entry = [...this.entries.values()].find((e) => e.code === code);
     requireValue(entry, 'pair_not_found', 404);
     requireValue(!entry.token, 'pair_already_approved', 409);
-    const { grant, token } = db.issue({ label, hours, role: 'operator' });
+    const { grant, token } = db.issue({ label, hours, policy, role: 'operator' });
     entry.token = token;
     db.audit('admin', 'phone.approved', grant.id);
     return { grant };

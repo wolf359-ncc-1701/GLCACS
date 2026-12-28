@@ -30,7 +30,7 @@ test('devices:read provides discovery without paths, secrets or task privileges'
   assert.equal(snapshot.onlineCount, 1);
   const mac = snapshot.devices.find((d) => d.id === 'mac');
   assert.ok(mac.capabilities.includes('device.health'));
-  assert.equal(mac.version, '1.0.0');
+  assert.equal(mac.version, '1.1.0');
   assert.equal(mac.identity, 'individual');
   assert.ok(!JSON.stringify(snapshot).includes('secret-path'));
   await r.request('v1/devices', undefined, 'runs', 403);

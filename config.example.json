@@ -12,6 +12,7 @@
   "webhookAllowedHosts": [],
   "webhookTimeoutMs": 5000,
   "opsWebhookUrl": "",
+  "ccSwitchRoute": null,
   "modelPricing": {},
   "costUnit": "",
   "expectedDevices": [

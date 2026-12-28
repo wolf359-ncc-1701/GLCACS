@@ -4,6 +4,9 @@ import { Pairing } from './pairing.js';
 import { postWebhook } from './webhook.js';
 import { Workflows } from './workflows.js';
 import { buildPlan } from './plans.js';
+import { basic, can, visible, current, policyFor, changePolicy, sameOwner } from './access.js';
+import { parseUploadRequest } from './files.js';
+import { migration, describeRoute } from './ccswitch.js';
 
 const prefix = '/api/v1/ops';
 export class Operations {
@@ -16,6 +19,7 @@ export class Operations {
     this.paused = this.ledger.get('control', 'dispatch')?.paused === true;
     this.flows = new Workflows(this.ledger, {
       ...deps,
+      migration: this.config.ccSwitchRoute ? migration(this.config.ccSwitchRoute) : null,
       paused: () => this.paused,
       notify: (notice) => this.deliver(notice),
     });
@@ -148,22 +152,37 @@ export class Operations {
   snapshot(user) {
     const db = this.ledger;
     const admin = user.role === 'admin';
-    const { devices, onlineCount } = this.ctx.devicesView();
-    const attention = this.ctx.attention();
+    const devices = this.ctx.devicesView().devices.filter((d) => visible(user, d.id));
+    const onlineCount = devices.filter((d) => d.online).length;
+    const attention = this.ctx.attention().filter((item) => visible(user, item.target));
     return {
-      version: '1.0.0',
+      version: '1.1.0',
+      ...(can(user, 'migrate') &&
+      this.config.ccSwitchRoute &&
+      [this.config.ccSwitchRoute.source, this.config.ccSwitchRoute.destination].every((d) => visible(user, d))
+        ? { route: describeRoute(this.config.ccSwitchRoute) }
+        : {}),
       role: user.role,
+      ...(!admin
+        ? {
+            policy: user.policy || { templates: basic, devices: devices.map((d) => d.id), sessions: [] },
+            grantRevision: user.revision || 1,
+          }
+        : {}),
       paused: this.paused,
       onlineCount,
       devices,
       sampledAt: Date.now(),
       attention: admin ? attention : { count: attention.length },
-      sensors: db.readings(),
-      telemetry: db.list('telemetry').map((m) => ({ ...m, stale: Date.now() - Date.parse(m.sampledAt) > 300000 })),
+      sensors: !admin && user.policy ? [] : db.readings(),
+      telemetry: db
+        .list('telemetry')
+        .filter((m) => visible(user, m.id))
+        .map((m) => ({ ...m, stale: Date.now() - Date.parse(m.sampledAt) > 300000 })),
       workflows: this.flows.list(user),
       notices: db
         .list('notice')
-        .filter((n) => admin || n.owner === user.id)
+        .filter((n) => sameOwner(user, n))
         .slice(0, 50),
       ...(admin
         ? {
@@ -215,9 +234,12 @@ export class Operations {
       requireValue(user.role === 'admin', 'insufficient_scope', 403);
       const data = await readJsonBody(req, 1024);
       requireValue(data && typeof data === 'object', 'object_required');
+      data.policy = policyFor(data.policy, this.ctx.devicesView().devices);
       return sendJson(res, 200, this.pairing.approve(data, db));
     }
-    const match = url.pathname.slice(prefix.length).match(/^\/?([a-z]*)(?:\/([0-9a-f]{32})(?:\/([a-z]+))?)?$/);
+    const match = url.pathname
+      .slice(prefix.length)
+      .match(/^\/?([a-z]*)(?:\/([0-9a-f]{32})(?:\/([a-z]+))?)?$/);
     requireValue(match, 'not_found', 404);
     const [, section, key, action] = match;
     const method = req.method;
@@ -225,7 +247,25 @@ export class Operations {
     const post = method === 'POST';
     const reply = (value, status = 200) => sendJson(res, status, value);
     const admin = user.role === 'admin';
+    if (section === 'uploads' && !key && post) {
+      requireValue(can(user, 'handoff') || can(user, 'verify'), 'insufficient_scope', 403);
+      const { files } = await parseUploadRequest(req);
+      requireValue(current(user, db), 'grant_expired', 403);
+      requireValue(files.length === 1 && files[0].data.length > 0, 'single_upload_required');
+      const { name, mimeType, data } = files[0];
+      if (!admin) {
+        const total = db
+          .list('uploadOwner')
+          .filter((x) => x.owner === user.id)
+          .reduce((n, x) => n + x.size, 0);
+        requireValue(total + data.length <= 100 * 1024 * 1024, 'upload_quota', 413);
+      }
+      const file = this.ctx.files.saveBuffer(name, mimeType, data);
+      db.save('uploadOwner', { id: file.fileId, owner: user.id, size: file.size });
+      return reply({ files: [file] }, 201);
+    }
     const body = post || method === 'PUT' ? await readJsonBody(req, 64000) : {};
+    requireValue(current(user, db), 'grant_expired', 403);
     requireValue(body && typeof body === 'object' && !Array.isArray(body), 'object_required');
     if (section === 'sensors' && post && !key) {
       requireValue(admin || (user.role === 'sensor' && user.sensorId === body.id), 'insufficient_scope', 403);
@@ -242,7 +282,11 @@ export class Operations {
         const offset = Number(url.searchParams.get('offset') || '0');
         const limit = Number(url.searchParams.get('limit') || '80');
         requireValue(
-          Number.isSafeInteger(offset) && offset >= 0 && Number.isInteger(limit) && limit >= 1 && limit <= 100,
+          Number.isSafeInteger(offset) &&
+            offset >= 0 &&
+            Number.isInteger(limit) &&
+            limit >= 1 &&
+            limit <= 100,
           'invalid_page'
         );
         const items = this.flows.list(user, offset, limit + 1);
@@ -256,7 +300,7 @@ export class Operations {
     }
     if (section === 'notices' && key && action === 'read' && post) {
       const n = db.get('notice', key);
-      requireValue(n && (admin || n.owner === user.id), 'not_found', 404);
+      requireValue(n && sameOwner(user, n), 'not_found', 404);
       return reply(db.save('notice', { ...n, read: true }));
     }
     requireValue(admin, 'insufficient_scope', 403);
@@ -284,7 +328,15 @@ export class Operations {
       if (key && method === 'DELETE')
         return reply(db.forget('memory', key, Number(url.searchParams.get('revision'))));
     }
-    if (!key && section === 'grants' && post) return reply(db.issue(body), 201);
+    if (section === 'grants') {
+      if (!key && post)
+        return reply(
+          db.issue({ ...body, policy: policyFor(body.policy, this.ctx.devicesView().devices) }),
+          201
+        );
+      if (key && method === 'PUT')
+        return reply(changePolicy(db, this.flows, this.ctx.devicesView().devices, key, body));
+    }
     if (!key && section === 'rules' && post) return reply(this.rule(body), 201);
     if (key && method === 'DELETE' && ['grants', 'rules'].includes(section)) {
       const removed = db.forget(section.slice(0, -1), key);

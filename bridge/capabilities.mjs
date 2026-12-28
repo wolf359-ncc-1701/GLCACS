@@ -16,7 +16,7 @@ export function offeredCapabilities(config) {
   const capabilities = names.filter(
     (name) => (!enabled || enabled.includes(name)) && (name !== 'git.inspect' || projects.length > 0)
   );
-  return { version: '1.0.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
+  return { version: '1.1.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
 }
 
 export function cpuCount(

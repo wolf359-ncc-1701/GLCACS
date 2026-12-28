@@ -912,6 +912,7 @@ export class BridgeAgent {
       }
     }
     const resumeId = sessionInfo?.sessionId || '';
+    if (task.requireSessionId && (!explicitSession || resumeId !== explicitSession)) throw new Error('session_id_mismatch');
     const cwd = this.resolveCwd(task.cwd || sessionInfo?.cwd || profile.defaultCwd, profile);
     const lockKey = resumeId || `new:${task.id}`;
     if (lockKey && record.sessionKey !== lockKey) {

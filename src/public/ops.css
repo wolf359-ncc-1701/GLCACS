@@ -306,10 +306,11 @@ footer i {
   padding-right: 18px;
 }
 #message {
+  pointer-events: none;
   z-index: 20;
   position: fixed;
   right: clamp(10px, 3vw, 55px);
-  top: 14px;
+  top: 72px;
   max-width: min(430px, 92vw);
   color: var(--cyan);
   background: #142832;
@@ -810,6 +811,60 @@ footer i {
   .audit-line {
     grid-template-columns: 1fr 1.6fr;
   }
+}
+#scope-form fieldset {
+  margin: 0;
+  padding: 14px;
+  min-width: 0;
+  border: 1px solid var(--rail);
+  border-radius: 8px;
+}
+#scope-form legend {
+  color: var(--cyan);
+  padding: 0 6px;
+}
+.scope-grid {
+  display: grid;
+  gap: 9px;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+}
+.scope-grid label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px;
+  background: var(--field);
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.scope-grid input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--cyan);
+}
+#scope-note {
+  color: var(--warm);
+  line-height: 1.55;
+}
+#scope-form,
+#scope-note,
+.reference,
+.steps li {
+  overflow-wrap: anywhere;
+}
+#scope-form {
+  scroll-margin-top: 80px;
+}
+option:disabled {
+  color: var(--muted);
+}
+.approval .steps {
+  margin: 12px 0;
 }
 @media (max-width: 900px) {
   .frame {

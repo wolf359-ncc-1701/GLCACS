@@ -96,7 +96,7 @@ export class Ledger {
     });
     return { removed: key };
   }
-  issue({ role, label, sensorId, hours }) {
+  issue({ role, label, sensorId, hours, policy }) {
     requireValue(
       ['operator', 'sensor'].includes(role) &&
         Number.isInteger(hours) &&
@@ -110,6 +110,7 @@ export class Ledger {
       id: id(),
       label: clean(label, 48),
       role,
+      ...(role === 'operator' ? { revision: 1, ...(policy ? { policy } : {}) } : {}),
       sensorId: role === 'sensor' ? sensorId : null,
       createdAt: Date.now(),
       expiresAt: Date.now() + hours * 3600000,
@@ -158,10 +159,24 @@ export class Ledger {
       'invalid_sample'
     );
     const old = this.get('sensor', key);
-    if (old && old.sampledAt === sampledAt && old.value === value && old.unit === unit && old.ttlSec === ttlSec) {
+    if (
+      old &&
+      old.sampledAt === sampledAt &&
+      old.value === value &&
+      old.unit === unit &&
+      old.ttlSec === ttlSec
+    ) {
       return { duplicate: true };
     }
     requireValue(!old || (old.sampledAt < sampledAt && old.unit === unit), 'sample_conflict', 409);
-    return this.save('sensor', { id: key, value, unit, sampledAt, ttlSec, receivedAt: Date.now(), source: actor });
+    return this.save('sensor', {
+      id: key,
+      value,
+      unit,
+      sampledAt,
+      ttlSec,
+      receivedAt: Date.now(),
+      source: actor,
+    });
   }
 }

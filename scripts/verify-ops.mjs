@@ -16,6 +16,14 @@ const r = await rig(
   },
   {
     config: {
+      ccSwitchRoute: {
+        name: '示例',
+        source: 'win',
+        destination: 'mac',
+        host: 'test@mac',
+        identity: 'test',
+        routerSha256: 'a'.repeat(64),
+      },
       expectedDevices: [
         { id: 'win', label: 'Windows', platform: 'win32' },
         { id: 'mac', label: 'Mac', platform: 'darwin' },
@@ -37,7 +45,10 @@ try {
     if (req.url().startsWith('http') && !req.url().startsWith(r.base + '/')) errors.push('external request');
   });
   const shot = async (name) => {
-    assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), 0);
+    assert.equal(
+      await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)),
+      0
+    );
     await page.screenshot({ path: path.join(out, name + '.png'), fullPage: true, animations: 'disabled' });
   };
   const open = async (name) => page.locator('[data-page="' + name + '"]').click();
@@ -131,7 +142,10 @@ try {
     await page.setViewportSize({ width, height: 850 });
     for (const section of ['home', 'history', 'memory', 'hardware', 'rules', 'access']) {
       await open(section);
-      assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), 0);
+      assert.equal(
+        await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)),
+        0
+      );
       if (width === 390 || width === 1280) await shot(section + width);
     }
   }
@@ -152,6 +166,41 @@ try {
   await phone.click('#submit-job');
   await phone.locator('#detail').filter({ hasText: '采集 3 台' }).waitFor();
   await phone.screenshot({ path: path.join(out, 'paired.png'), fullPage: true });
+  assert.equal(await phone.locator('#template option[value=handoff]').isDisabled(), true);
+  await phone.locator('#scope-note').filter({ hasText: '访问管理' }).waitFor();
+  await page.locator('#grants [data-policy]').first().click();
+  for (const k of ['migrate', 'handoff', 'compose'])
+    await page.locator('#scope-form input[value="' + k + '"]').check();
+  await page.locator('#scope-form input[value=phone]').uncheck();
+  await shot('scope-editor');
+  await page.click('#save-scope');
+  await page.locator('#scope-form').waitFor({ state: 'hidden' });
+  await phone.click('#refresh');
+  await phone.locator('#template option[value=migrate]:enabled').waitFor({ state: 'attached' });
+  assert.equal(await phone.locator('#nodes article').count(), 2);
+  assert.equal(await phone.locator('#detail').isVisible(), false);
+  assert.ok(!(await phone.locator('#recent').textContent()).includes('三端晨检'));
+  await phone.fill('#goal', '把 Windows 的 ccSwitch 示例复制到 Mac');
+  await phone.click('#preview');
+  await phone.locator('#plan').filter({ hasText: 'ccswitch.apply' }).waitFor();
+  assert.ok(!(await phone.locator('#plan').textContent()).includes('test@mac'));
+  await phone.screenshot({ path: path.join(out, 'mobile-migration.png'), fullPage: true });
+  await phone.fill('#goal', '');
+  await phone.selectOption('#template', 'handoff');
+  await phone.selectOption('#source', 'win');
+  await phone.selectOption('#destination', 'mac');
+  await phone.setInputFiles('#attachment', file('from-phone.txt', 'sent via phone'));
+  await phone.click('#preview');
+  await phone.locator('#plan').filter({ hasText: 'from-phone.txt' }).waitFor();
+  await phone.click('#submit-job');
+  await phone.locator('#detail').filter({ hasText: '等待人工' }).waitFor();
+  assert.equal(await phone.locator('[data-decision="approve"]').count(), 0);
+  await open('home');
+  await page.click('#refresh');
+  await page.locator('#recent [data-job]').first().click();
+  await page.waitForSelector('[data-decision="approve"]');
+  await page.click('[data-decision="approve"]');
+  await expect('#detail', '收件回执与原始文件一致');
   await phone.close();
   await page.goto(r.base + '/');
   await expect('#connection-badge', '3 台在线');

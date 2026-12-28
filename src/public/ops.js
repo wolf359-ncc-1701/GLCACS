@@ -41,6 +41,9 @@ const states = {
   timeout: '已超时',
 };
 const kinds = {
+  compose: '多步执行',
+  migrate: 'ccSwitch 配置迁移',
+  rollback: '撤销配置导入',
   briefing: '三端晨检',
   hardware: '硬件巡检',
   git: 'Git 项目对照',
@@ -50,7 +53,8 @@ const kinds = {
   collaborate: '智能体协作',
 };
 const areas = { personal: '个人', project: '项目', device: '设备', experience: '经验' };
-const status = (state) => '<span class="status ' + esc(state) + '">' + esc(states[state] || state) + '</span>';
+const status = (state) =>
+  '<span class="status ' + esc(state) + '">' + esc(states[state] || state) + '</span>';
 const issues = {
   pair_not_found: '配对码无效、已使用或过期，请重新发起配对。',
   pair_limit: '当前配对请求过多，请稍后重试。',
@@ -66,7 +70,25 @@ const issues = {
   need_two_agents: '需要两个在线且已就绪的智能体。',
   select_source_and_destination: '请选定验件端与接收端。',
   no_registered_project: '在线节点中未找到该项目，请确认项目 ID 已登记。',
-  insufficient_scope: '此授权无权执行该操作。',
+  insufficient_scope: '当前手机无权使用该流程、设备、会话或附件。请管理员在「访问管理 → 授权记录」编辑范围。',
+  migration_unconfigured: '尚未登记迁移路线。请先在控制机配置与目标机匹配的专用接收端。',
+  migration_requires_nodes: '源端和接收端均需要以独立身份在线。',
+  route_mismatch: '目标、方向或操作与登记路线不符。仅支持新增指定配置，保留现有供应商。',
+  use_migration_adapter: '请使用 ccSwitch 配置迁移。文件交接仅写入收件箱，不能导入配置。',
+  sensitive_goal_requires_adapter: '请填写任务，凭据迁移请使用专用流程，勿把密钥发给智能体。',
+  ambiguous_device: '一个步骤只允许一个设备。请将每个节点的指令单独写一行。',
+  choose_step_device: '请明确每一步的节点，例如“先让 Windows 检查日志，然后让 Mac 分析结果”。',
+  invalid_session_target: '指定会话仅支持单步、多步执行流程中的单个节点。',
+  invalid_clause_count: '请提供 1 至 8 个步骤。',
+  agent_unavailable: '目标节点的智能体未就绪，请检查节点或更换设备。',
+  invalid_policy_devices: '请至少选择一台已登记设备。',
+  invalid_policy_templates: '请至少选择一项手机流程。',
+  invalid_policy_sessions: '请核对会话 ID、设备和智能体，并启用多步执行。',
+  provider_identical: 'Mac 已有相同配置，本次未写入。',
+  provider_conflict: 'Mac 已有同名配置，已阻止覆盖。',
+  source_changed: '源配置已变化，请重新预览。',
+  destination_changed: '目标状态已变化，请重新预览。',
+  peer_unavailable: '未收到接收端回执，请核对原操作。',
   collaboration_needs_goal_and_two_nodes: '请输入目标，自动选端或选定两个不同的节点。',
   approval_invalid: '审批已过期或已被处理，请刷新。',
   plan_changed: '执行条件已变，请重新预览。',
@@ -100,7 +122,7 @@ let seq = 0,
 const seen = new Set();
 let more = [],
   hasMore = false;
-const uploadedFiles = new WeakMap();
+let uploadedFiles = new WeakMap();
 const admin = () => state?.role === 'admin';
 
 function message(text = '', bad = true) {
@@ -191,9 +213,11 @@ function options(id, opts) {
 const glyphs = {
   win: '<rect x="3" y="4" width="41" height="28" rx="3"/><path d="M3 25h41M19 32l-2 6h13l-2-6M11 38h25M10 11l4 4-4 4m8 0h8M35 28h4"/>',
   mac: '<path d="M6 30V8q0-3 3-3h29q3 0 3 3v22M2 31h44l-3 5H5zM19 31l1 2h7l1-2M11 24l7-8 5 5 6-9 7 12H11z"/>',
-  phone: '<rect x="12" y="2" width="24" height="38" rx="4"/><path d="M20 6h8M20 36h8M16 22h4l3-7 4 11 2-4h3"/>',
+  phone:
+    '<rect x="12" y="2" width="24" height="38" rx="4"/><path d="M20 6h8M20 36h8M16 22h4l3-7 4 11 2-4h3"/>',
 };
-const identityLabel = (id) => ({ individual: '独立身份', shared: '共享身份', revoked: '已撤权' })[id] || '未授权';
+const identityLabel = (id) =>
+  ({ individual: '独立身份', shared: '共享身份', revoked: '已撤权' })[id] || '未授权';
 function device(d) {
   const glyph = /android|phone|dn2101/i.test(d.platform + ' ' + d.id)
     ? 'phone'
@@ -263,7 +287,9 @@ function meters(devices) {
     devices
       .map((d) => {
         const systemHeadroom = Number.isFinite(d.systemFreePercent);
-        const used = Math.round(100 - (systemHeadroom ? d.systemFreePercent : (d.freeBytes * 100) / d.totalBytes));
+        const used = Math.round(
+          100 - (systemHeadroom ? d.systemFreePercent : (d.freeBytes * 100) / d.totalBytes)
+        );
         return (
           '<article class="reading"><div class="row"><strong>' +
           esc(d.id) +
@@ -330,6 +356,92 @@ function drawNotices() {
   }
   state.notices.forEach((n) => seen.add(n.id));
 }
+const defaults = ['briefing', 'hardware', 'collaborate'];
+const allowed = (k) => admin() || state.policy?.templates?.includes(k);
+let scopeTarget = null;
+function showScope(g) {
+  if (!admin() || !g || g.role !== 'operator') return;
+  scopeTarget = g;
+  const p = g.policy || { templates: defaults, devices: state.devices.map((d) => d.id), sessions: [] };
+  $('scope-title').textContent = '编辑授权 · ' + g.label;
+  const box = (k, v, checked) =>
+    '<label><input type="checkbox" value="' +
+    esc(k) +
+    '" ' +
+    (checked ? 'checked' : '') +
+    ' />' +
+    esc(v) +
+    '</label>';
+  $('scope-devices').innerHTML = state.devices
+    .map((d) => box(d.id, d.label + ' · ' + d.id, p.devices.includes(d.id)))
+    .join('');
+  $('scope-templates').innerHTML = [
+    'briefing',
+    'hardware',
+    'collaborate',
+    'git',
+    'verify',
+    'handoff',
+    'compose',
+    'migrate',
+  ]
+    .map((k) => box(k, kinds[k], p.templates.includes(k)))
+    .join('');
+  $('scope-sessions').value = (p.sessions || []).map((s) => [s.device, s.agent, s.id].join(' ')).join('\n');
+  $('scope-form').hidden = false;
+  $('scope-form').scrollIntoView({ block: 'start' });
+}
+$('close-scope').onclick = () => {
+  scopeTarget = null;
+  $('scope-form').hidden = true;
+};
+form('scope-form', 'save-scope', async () => {
+  const g = scopeTarget;
+  if (!g) return;
+  const checked = (id) => all('#scope-' + id + ' input:checked').map((el) => el.value);
+  const sessions = $('scope-sessions')
+    .value.split(/\r?\n/)
+    .filter((x) => x.trim())
+    .map((line) => {
+      const row = line.trim().split(/\s+/);
+      if (row.length !== 3) throw new Error(issues.invalid_policy_sessions);
+      return { device: row[0], agent: row[1], id: row[2] };
+    });
+  const policy = { devices: checked('devices'), templates: checked('templates'), sessions };
+  if (!confirm('保存「' + g.label + '」的授权？将停止该授权的未完成委托。')) return;
+  await request('/grants/' + g.id, { revision: g.revision || 1, policy }, 'PUT');
+  $('close-scope').click();
+  await refresh();
+  message('授权范围已更新，手机刷新即可生效。', false);
+});
+function drawScope() {
+  const blocked = [];
+  for (const opt of $('template').options) {
+    if (!opt.value) continue;
+    if (!opt.dataset.title) opt.dataset.title = opt.textContent;
+    opt.disabled = !allowed(opt.value);
+    opt.hidden = opt.value === 'release' && !admin();
+    const text = opt.dataset.title + (opt.disabled ? ' · 未授权' : '');
+    if (opt.textContent !== text) opt.textContent = text;
+    if (opt.disabled && !opt.hidden) blocked.push(kinds[opt.value]);
+  }
+  if ($('template').selectedOptions[0]?.disabled) {
+    $('template').value = '';
+    resetPreview();
+    layoutComposer();
+  }
+  $('scope-note').hidden = admin();
+  $('scope-note').textContent = blocked.length
+    ? '未授权 · ' + blocked.join('、') + '。请管理员在「访问管理 → 授权记录」编辑范围。'
+    : '文件写入、配置迁移及智能体调用须由管理员批准。';
+  $('sample').disabled = !allowed('hardware');
+  options('bound-session', [
+    ['', '新建会话'],
+    ...(state.policy?.sessions || []).map((s) => [s.id, s.device + ' · ' + s.agent + ' · ' + s.id]),
+  ]);
+  $('session-field').hidden = !admin();
+  $('bound-field').hidden = admin() || !state.policy?.sessions?.length;
+}
 function drawState() {
   $('role').textContent = admin() ? '管理员' : '手机授权';
   $('count').textContent = state.onlineCount + ' / ' + state.devices.length;
@@ -364,7 +476,8 @@ function drawState() {
       .join('') || empty('尚未接入外部读数。管理员可在访问管理中为单个传感器授权。')
   );
   const opts = [['', '自动选择'], ...state.devices.map((d) => [d.id, d.label + (d.online ? '' : ' · 离线')])];
-  for (const field of ['source', 'destination', 'recipient']) options(field, opts);
+  for (const field of ['source', 'destination', 'recipient', 'worker']) options(field, opts);
+  drawScope();
   if (admin()) drawAdmin();
   drawNotices();
 }
@@ -408,7 +521,8 @@ function drawAdmin() {
       .join('')
   );
   const m = state.metrics;
-  const pair = (name, value) => '<div><small>' + esc(name) + '</small><strong>' + esc(value) + '</strong></div>';
+  const pair = (name, value) =>
+    '<div><small>' + esc(name) + '</small><strong>' + esc(value) + '</strong></div>';
   render(
     'metrics',
     pair('完成 / 已结束', m.succeeded + ' / ' + m.ended) +
@@ -472,11 +586,17 @@ function drawAdmin() {
           '</strong><button data-remove="grants" data-id="' +
           g.id +
           '">撤销</button></div><p>' +
-          (g.role === 'sensor' ? '传感器 · ' + esc(g.sensorId) : '手机智能体') +
+          (g.role === 'sensor'
+            ? '传感器 · ' + esc(g.sensorId)
+            : '手机 · ' + esc((g.policy?.templates || defaults).map((k) => kinds[k]).join('、'))) +
           ' · ' +
           time(g.expiresAt) +
           (g.expiresAt <= state.sampledAt ? ' 已过期' : ' 到期') +
-          '</p></article>'
+          '</p>' +
+          (g.role === 'operator' && g.expiresAt > state.sampledAt
+            ? '<button data-policy="' + esc(g.id) + '">编辑范围</button>'
+            : '') +
+          '</article>'
       )
       .join('') || empty('尚未签发临时授权。')
   );
@@ -503,7 +623,9 @@ function drawNotes() {
   render(
     'notes',
     state.memory
-      .filter((m) => [m.title, m.text, m.source, m.space, areas[m.space]].join(' ').toLowerCase().includes(term))
+      .filter((m) =>
+        [m.title, m.text, m.source, m.space, areas[m.space]].join(' ').toLowerCase().includes(term)
+      )
       .map(
         (m) =>
           '<article class="record"><div class="row"><strong>' +
@@ -532,6 +654,11 @@ function drawNotes() {
 }
 const describe = {
   'agent.run': '分析目标',
+  'agent.execute': '按批准指令执行',
+  'ccswitch.inspect': '检查源配置、目标数据库和本机路由',
+  'ccswitch.apply': '备份并导入 · 不切换当前供应商',
+  'ccswitch.verify': '回读配置与路由状态',
+  'ccswitch.rollback': '撤销本次新增配置',
   'agent.review': '独立复核',
   'device.health': '采集设备指标',
   'git.inspect': '只读检查项目',
@@ -569,7 +696,9 @@ function steps(plan) {
           esc(s.action) +
           '</code>' +
           (s.args?.projectId ? '<p>项目 ' + esc(s.args.projectId) + '</p>' : '') +
-          (s.error ? '<p class="caution">' + esc(s.error) + '</p>' : '') +
+          (s.instruction ? '<p class="plain">' + esc(s.instruction) + '</p>' : '') +
+          (s.sessionId ? '<code>续接会话 · ' + esc(s.sessionId) + '</code>' : '') +
+          (s.error ? '<p class="caution">' + esc(issues[s.error] || s.error) + '</p>' : '') +
           attempt +
           evidence +
           '</div></li>'
@@ -581,6 +710,24 @@ function steps(plan) {
 }
 function references(p) {
   let html = '';
+  if (p.route) {
+    const r = p.route;
+    html +=
+      '<div class="reference"><strong>' +
+      esc(r.name) +
+      ' · Codex</strong><p>' +
+      esc(r.source) +
+      ' → ' +
+      esc(r.destination) +
+      '</p>' +
+      (p.template === 'rollback'
+        ? '<p>仅移除未被改动且未启用的新增项。原备份保留。</p>'
+        : '<p>先只读检查。批准后通过 SSH 传输本项和凭据，备份目标库，按需运行同版图片路由（仅本机 15722 端口）。不切换供应商，不调用模型。</p>') +
+      (p.steps[0].result?.router
+        ? '<strong>图片路由 · ' + (p.steps[0].result.router === 'ready' ? '就绪' : '需启动') + '</strong>'
+        : '') +
+      '</div>';
+  }
   if (p.file)
     html +=
       '<div class="reference"><strong>' +
@@ -607,7 +754,8 @@ function references(p) {
       '<div class="reference">附加记忆 · ' +
       p.memory.map((m) => esc(m.title) + ' V' + m.revision).join('、') +
       '</div>';
-  if (p.unavailable.length) html += '<p class="caution">未纳入计划 · ' + esc(p.unavailable.join('、')) + '</p>';
+  if (p.unavailable.length)
+    html += '<p class="caution">未纳入计划 · ' + esc(p.unavailable.join('、')) + '</p>';
   return html;
 }
 function showDecision(j) {
@@ -633,7 +781,9 @@ function showDecision(j) {
       j.id +
       '">核验通过</button><button data-verdict="false_positive" data-workflow="' +
       j.id +
-      '">标记误报</button></div>'
+      '">标记误报</button>' +
+      (j.template === 'migrate' ? '<button data-undo="' + esc(j.id) + '">预览撤销导入</button>' : '') +
+      '</div>'
     );
   }
   if (['timeout', 'failed', 'cancelled', 'succeeded'].includes(j.status)) return '';
@@ -653,7 +803,9 @@ function showDecision(j) {
   if (!a || !admin()) return '<div class="actions">' + cancel + '</div>';
   const agent = a.action.startsWith('agent.');
   const draft =
-    a.action === 'agent.review' ? '<p>将转发以下初稿</p><pre>' + esc(j.steps[0].result.answer) + '</pre>' : '';
+    a.action === 'agent.review'
+      ? '<p>将转发以下初稿</p><pre>' + esc(j.steps[0].result.answer) + '</pre>'
+      : '';
   const context = j.memory
     .map((m) => state.memory.find((r) => r.id === m.id && r.revision === m.revision))
     .map((m) =>
@@ -670,15 +822,23 @@ function showDecision(j) {
     '</strong> · ' +
     time(a.expiresAt) +
     ' 前有效</p>' +
-    (agent
-      ? '<p>将把目标、已选记忆及适用的初稿交给该端智能体，可能产生模型费用。该端仍按本地权限运行，请核查内容来源。</p>' +
-        context +
-        draft
-      : '<p>将把以上文件写入接收端专用收件箱，文件名为操作编号，不自动打开。</p>') +
+    (j.route
+      ? '<p>请确认以上配置、目标和路由。仅允许本次操作。</p>'
+      : a.action === 'agent.execute'
+        ? '<p>节点将按本机权限执行下列指令，可能改动文件并产生费用。先前结果会作为参考交给后续节点。</p>' +
+          steps(j)
+        : agent
+          ? '<p>将把目标、已选记忆及适用的初稿交给该端智能体，可能产生模型费用。该端仍按本地权限运行，请核查内容来源。</p>' +
+            context +
+            draft
+          : '<p>将把以上文件写入接收端专用收件箱，文件名为操作编号，不自动打开。</p>') +
     '<code>操作编号　' +
     esc(a.operationId) +
     '</code><div class="actions">' +
     action('approve', '批准本次操作', 'approve') +
+    (j.steps.filter((s) => s.approval && !s.approved).length > 1
+      ? action('plan', '批准整单 · 含后续步骤')
+      : '') +
     action('reject', '拒绝并结束') +
     '</div></article>'
   );
@@ -690,14 +850,19 @@ function drawDetail(j) {
     (j.template === 'briefing' || j.template === 'hardware') && rows?.length
       ? '<div class="readings">' + meters(rows) + '</div>'
       : report?.answer
-        ? '<h3>复核意见</h3><p class="plain">' + esc(report.answer) + '</p>'
+        ? '<h3>' +
+          (j.template === 'compose' ? '执行回复' : '复核意见') +
+          '</h3><p class="plain">' +
+          esc(report.answer) +
+          '</p>'
         : j.template === 'git' && rows?.length
           ? '<p>' +
             (rows.length > 1 ? (report.sameCommit ? '提交一致' : '未确认提交一致') : '仅有一端数据') +
             '</p>' +
             rows
               .map(
-                (d) => '<code>' + esc(d.id) + ' · ' + esc(d.branch) + ' · ' + esc(d.head || '无提交') + '</code>'
+                (d) =>
+                  '<code>' + esc(d.id) + ' · ' + esc(d.branch) + ' · ' + esc(d.head || '无提交') + '</code>'
               )
               .join('')
           : '';
@@ -761,13 +926,32 @@ async function refresh() {
       el.hidden = data.role !== 'admin';
     });
   }
+  if (state && state.grantRevision !== data.grantRevision) {
+    resetPreview();
+    uploadedFiles = new WeakMap();
+    detailSeq++;
+    selected = null;
+    details = null;
+    more = [];
+    hasMore = false;
+    $('detail').hidden = true;
+    render('detail', '');
+    $('composer').reset();
+    $('scope-note').hidden = false;
+  }
+  const change = state?.grantRevision !== data.grantRevision;
   state = data;
+  if (change) layoutComposer();
   online = true;
   $('link').textContent = 'LINK ONLINE';
   drawState();
   if (selected && !document.hidden && !details?.approval && ['home', 'history'].includes(page)) {
-    if (state.workflows.find((j) => j.id === selected)?.revision !== details?.revision) await showJob(selected);
-  } else if (details?.approval && state.workflows.find((j) => j.id === selected)?.revision !== details.revision) {
+    if (state.workflows.find((j) => j.id === selected)?.revision !== details?.revision)
+      await showJob(selected);
+  } else if (
+    details?.approval &&
+    state.workflows.find((j) => j.id === selected)?.revision !== details.revision
+  ) {
     await showJob(selected);
   }
 }
@@ -790,6 +974,7 @@ function resetPreview() {
 function layoutComposer() {
   const kind = $('template').value;
   $('routing').hidden = !['handoff', 'collaborate', 'release'].includes(kind);
+  $('compose-fields').hidden = kind !== 'compose';
   $('bundle-fields').hidden = $('recipient-field').hidden = kind !== 'release';
   $('context-field').hidden = kind !== 'collaborate' || !admin();
   $('project-field').hidden = kind !== 'git';
@@ -800,7 +985,18 @@ function layoutComposer() {
         '预览会上传四个文件至控制机。第一端读取源文件和成品，第二端读取预览和成品，第三端批准后仅接收成品。',
       handoff: '预览会上传附件至控制机。第一端校验，批准后第二端写入收件箱，随后回读核验。',
       verify: '预览会上传附件至控制机。执行时各在线节点读取同一份附件并比对摘要，不写入收件箱。',
-      collaborate: '第一端分析，第二端接收初稿并复核。两次调用都需要管理员单独批准。',
+      collaborate: '仅分析与复核，不负责写入。管理员可逐步批准或批准整单。',
+      compose:
+        '每行一个节点和动作，最多八步。例如“先让 Windows 整理日志，然后让 Mac 复核结果”。智能体会按本地权限执行。跨端结果会传给后续节点。',
+      migrate: state.route
+        ? '仅新增「' +
+          state.route.name +
+          '」 · ' +
+          state.route.source +
+          ' → ' +
+          state.route.destination +
+          '。请勿粘贴凭据。'
+        : '此范围内没有可用的登记路线。',
       git:
         '只读已登记的项目。可用 ID · ' +
         ([...new Set(state.devices.flatMap((d) => d.projects))].join('、') || '暂无'),
@@ -813,7 +1009,7 @@ async function upload(id) {
   if (!uploadedFiles.has(file)) {
     const form = new FormData();
     form.append('files', file);
-    const response = await request('/api/files', form);
+    const response = await request(admin() ? '/api/files' : base + '/uploads', form);
     uploadedFiles.set(file, response.files[0].fileId);
   }
   return uploadedFiles.get(file);
@@ -822,6 +1018,12 @@ async function preview() {
   if (!online) throw new Error('请等待控制机重新连接。');
   const stamp = revision;
   const input = { goal: $('goal').value.trim(), template: $('template').value };
+  if (input.template === 'compose') {
+    const id = admin() ? $('worker-session').value.trim() : $('bound-session').value;
+    const node = $('worker').value || state.policy?.sessions?.find((s) => s.id === id)?.device;
+    if (id) input.sessionId = id;
+    if (node) input.targets = [node];
+  }
   if (!$('routing').hidden) input.targets = [$('source').value, $('destination').value].filter(Boolean);
   if (!$('context-field').hidden && $('context').value) input.memoryIds = [$('context').value];
   if (!$('project-field').hidden) input.projectId = $('project').value.trim();
@@ -1003,7 +1205,9 @@ $('toggle-pause').onclick = () =>
   work(async () => {
     const paused = !state.paused;
     if (
-      !confirm(paused ? '暂停新派发？已经发送的操作可能仍在运行。' : '恢复派发？未发送的排队任务与规则也将恢复。')
+      !confirm(
+        paused ? '暂停新派发？已经发送的操作可能仍在运行。' : '恢复派发？未发送的排队任务与规则也将恢复。'
+      )
     )
       return;
     await request('/control', { paused });
@@ -1014,9 +1218,33 @@ document.addEventListener('click', (e) => {
   if (!button) return;
   const d = button.dataset;
   if (d.page) return changeScreen(d.page);
+  if (d.policy) return showScope(state.grants.find((g) => g.id === d.policy));
+  if (d.undo)
+    return work(async () => {
+      const input = { template: 'rollback', previousId: d.undo };
+      const p = await request('/plans', input);
+      if (
+        !confirm(
+          '撤销「' +
+            p.route.name +
+            '」在 ' +
+            p.route.destination +
+            ' 的本次导入？仅当未切换且未修改时允许。提交后仍需批准。'
+        )
+      )
+        return;
+      const job = await request('/workflows', {
+        ...input,
+        planHash: p.planHash,
+        idempotencyKey: 'undo-' + d.undo,
+      });
+      await showJob(job.id, true);
+      await refresh();
+    }, button);
   if (d.revoke)
     return work(async () => {
-      if (!confirm('撤销 ' + d.revoke + ' 的当前凭据并断开连接？必须在该设备上配置新凭据才能重新接入。')) return;
+      if (!confirm('撤销 ' + d.revoke + ' 的当前凭据并断开连接？必须在该设备上配置新凭据才能重新接入。'))
+        return;
       await request('/revoke', { deviceId: d.revoke });
       await refresh();
     }, button);
@@ -1074,9 +1302,22 @@ document.addEventListener('click', (e) => {
   if (d.decision)
     return work(async () => {
       if (d.decision === 'cancel' && !confirm('停止后续派发？已执行的操作可能无法撤回。')) return;
-      if (d.decision === 'abandon' && !confirm('尚未确认原操作结果。标记为人工关闭，不重发或撤回已执行动作？'))
+      if (
+        d.decision === 'abandon' &&
+        !confirm('尚未确认原操作结果。标记为人工关闭，不重发或撤回已执行动作？')
+      )
         return;
-      await request('/workflows/' + d.workflow + '/' + d.decision, {
+      const whole = d.decision === 'plan';
+      if (
+        whole &&
+        (!details ||
+          details.id !== d.workflow ||
+          details.approval?.id !== d.approval ||
+          !confirm('批准整份计划？后续已列出的智能体调用会自动执行并接收前序结果，不再逐次询问。'))
+      )
+        return;
+      await request('/workflows/' + d.workflow + '/' + (whole ? 'approve' : d.decision), {
+        ...(whole ? { scope: 'plan', planHash: details.planHash } : {}),
         approvalId: d.approval,
         confirm: d.workflow,
       });

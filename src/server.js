@@ -557,6 +557,7 @@ export function createControlServer(options = {}) {
       timeoutSec: task.timeoutSec,
       sessionId: task.sessionId || undefined,
       sessionTitle: task.sessionTitle || undefined,
+      requireSessionId: Boolean(task.sessionId && task.idempotencyKey?.startsWith('ops.')),
       model: task.model || undefined,
       modelProvider: task.modelProvider || undefined,
       reasoningEffort: task.reasoningEffort || undefined,
@@ -740,7 +741,7 @@ export function createControlServer(options = {}) {
     };
   }
 
-  async function createAndDispatch(input) {
+  async function createAndDispatch(input, beforeDispatch) {
     const target = String(input.target || '').trim();
     if (!target) throw Object.assign(new Error('target is required'), { statusCode: 400, code: 'target_required' });
     const kind = input.kind || (input.command ? 'command' : 'agent');
@@ -879,6 +880,7 @@ export function createControlServer(options = {}) {
       return concurrent;
     }
     if (ops.paused) throw Object.assign(new Error('Dispatch paused'),{statusCode:409,code:'dispatch_paused'});
+    if (typeof beforeDispatch === 'function') beforeDispatch();
     const task = store.create({
       ...input, target, kind,
       prompt: input.prompt ? String(input.prompt) : '',
@@ -1695,7 +1697,7 @@ export function createControlServer(options = {}) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'1.0.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
+      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'1.1.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
     }
     if (!requireAuth(req, res)) return;
 
@@ -1829,6 +1831,7 @@ export function createControlServer(options = {}) {
     config,
     secrets,
     dataDir,
+    ops,
     listen(port = config.port, host = config.host) {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
