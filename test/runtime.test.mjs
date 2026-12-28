@@ -107,6 +107,43 @@ test('untemplated mobile goal: discover, propose once, run a DAG, compare eviden
   assert.equal(calls.length, 1);
 });
 
+test('Flash three-step plan binds its sole dependency by position before preview and dispatch', async (t) => {
+  const steps = [
+    calc('return [22,9,3,14].sort((a,b)=>a-b);'),
+    calc('return input.prior[0].slice(0,3);', 'mac', [0]),
+    calc('return input.prior[1].reduce((s,x)=>s+x,0);', 'win', [1]),
+  ];
+  const { r, calls } = await server(t, () => ({ steps }), { model: 'deepseek-v4.1-flash' });
+  const { token } = await issue(r);
+  const p = await r.request(plans, preview({ planner: 'model' }), token);
+  assert.equal(p.planner, 'model');
+  assert.deepEqual(p.steps[2].dependsOn, [1]);
+  assert.equal(p.steps[2].code, 'return input.prior[0].reduce((s,x)=>s+x,0);');
+  const j = await r.request(jobs, submit(p), token, 201);
+  const done = await wait(r, j.id, 'succeeded', token);
+  assert.equal(done.steps[2].result.value, 26);
+  assert.equal(done.steps[2].code, p.steps[2].code);
+  const explicit = await r.request(plans, preview({ steps }), token);
+  assert.equal(explicit.steps[2].code, steps[2].code);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'deepseek-v4.1-flash');
+});
+
+test('model input binding leaves strings, optional reads and multiple dependencies intact', async (t) => {
+  const steps = [
+    calc(),
+    calc('return input.prior[0].slice(1)', 'mac', [0]),
+    calc("return 'input.prior[1].length'", 'win', [1]),
+    calc('return input.prior[1]?.length ?? 0', 'mac', [1]),
+    calc('return input.prior[1].length', 'win', [1, 0]),
+    calc('return input.prior[2].length', 'mac', [1]),
+  ];
+  const { r } = await server(t, () => ({ steps }));
+  const { token } = await issue(r);
+  const p = await r.request(plans, preview({ planner: 'model' }), token);
+  assert.deepEqual(p.steps.slice(0, -1).map((s) => s.code), steps.map((s) => s.code));
+});
+
 test('no arbitrary terminal or device, hidden write or bogus dependency can be smuggled in a proposal', async (t) => {
   const r = await rig(t);
   await r.connect('win', { profiles });

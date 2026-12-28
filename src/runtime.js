@@ -131,6 +131,16 @@ function serviceHost(key, { goal, services }) {
   return host;
 }
 
+// Some planners index prior by step ID. Only correct a direct, otherwise invalid
+// dereference of the sole declared dependency, before the preview is hashed.
+function bindModelInput(code, dependsOn) {
+  if (dependsOn.length !== 1 || dependsOn[0] === 0) return code;
+  return code.replace(
+    /^(return[ \t]+input\.prior\s*\[\s*)([1-9]\d*)(?=\s*\]\s*(?:\.|\[))/,
+    (match, prefix, index) => (Number(index) === dependsOn[0] ? prefix + '0' : match)
+  );
+}
+
 function compile(raw, env, model = false) {
   const { pool, all, user, file, named } = env;
   requireValue(Array.isArray(raw) && raw.length >= 1 && raw.length <= 8, 'invalid_proposal');
@@ -211,7 +221,8 @@ function compile(raw, env, model = false) {
       step.args = { host: serviceHost(s.host, env) };
     } else if (action === 'data.compute') {
       only(s, [...base, 'code']);
-      step.code = clean(s.code, 6000);
+      const code = clean(s.code, 6000);
+      step.code = model ? bindModelInput(code, dependsOn) : code;
       requireValue(dependsOn.length || !file || file.size <= 98304, 'compute_file_too_large', 413);
     } else if (action === 'git.inspect') {
       only(s, [...base, 'projectId']);
