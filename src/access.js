@@ -51,7 +51,7 @@ export function policyFor(policy, nodes) {
         (s) =>
           s &&
           devices.includes(s.device) &&
-          ['codex', 'dsh'].includes(s.agent) &&
+          ['codex', 'dsh','agy','agy-app'].includes(s.agent) &&
           sessionKey(s.id) &&
           (templates.includes('compose') || templates.includes('runtime'))
       ),

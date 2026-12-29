@@ -1,7 +1,7 @@
 import { setImmediate as yieldIO } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { hash, requireValue } from './ledger.js';
-import { can, visible } from './access.js';
+import { can, current, sessionKey, visible } from './access.js';
 
 // A setting belongs to one principal, not its label. A new grant or a scope edit cannot inherit it.
 export function approvalFor(db, user) {
@@ -128,6 +128,45 @@ const accepted = {
   'agent.review': ['collaborate'],
   'inbox.accept': ['handoff', 'runtime'],
 };
+// A phone can continue only a conversation it created through this single-step
+// route, never a raw session ID, another user's run or a manually approved thread.
+export function ownThread(job, user, db) {
+  const step = job?.steps?.[0];
+  if (
+    user.role !== 'operator' ||
+    !job ||
+    job.owner !== user.id ||
+    job.grantRevision !== (user.revision || 1) ||
+    !current(user, db) ||
+    !can(user, 'runtime') ||
+    job.template !== 'runtime' ||
+    job.planner !== 'local' ||
+    job.status !== 'succeeded' ||
+    job.steps?.length !== 2 ||
+    job.file ||
+    job.memory?.length ||
+    !step?.direct ||
+    step.action !== 'agent.execute' ||
+    step.approved?.by !== 'policy' ||
+    !visible(user, step.target) ||
+    !sessionKey(step.result?.sessionId) ||
+    (step.sessionId && (!step.previousWorkflowId || step.sessionId !== step.result.sessionId))
+  )
+    return null;
+  const mode = approvalFor(db, user);
+  const answer = step.result.answer;
+  if (
+    !mode.enabled ||
+    job.autoApprovalRevision !== mode.revision ||
+    !answer ||
+    answer.length >= 16000 ||
+    sensitive(answer) ||
+    credentialMarker.test(answer)
+  )
+    return null;
+  return { agent: step.agent, target: step.target, sessionId: step.result.sessionId };
+}
+
 function inspect(plan, step, user, db, ctx) {
   if (
     !Object.hasOwn(accepted, step.action) ||
@@ -156,14 +195,35 @@ function inspect(plan, step, user, db, ctx) {
     return null;
   }
   if (
-    !['codex', 'dsh'].includes(step.agent) ||
+    !['codex', 'dsh', 'agy', 'agy-app'].includes(step.agent) ||
     !device.profiles.some((p) => p.name === step.agent && (p.available || p.pipeAlive))
   )
     return 'unavailable';
-  if (plan.file || plan.memory.length || step.sessionId) return 'private_context';
+  if (plan.file || plan.memory.length) return 'private_context';
+  if (step.sessionId) {
+    const source =
+      step.previousWorkflowId && ownThread(db.get('workflow', step.previousWorkflowId), user, db);
+    if (
+      !source ||
+      !step.direct ||
+      source.target !== step.target ||
+      source.agent !== step.agent ||
+      source.sessionId !== step.sessionId
+    )
+      return 'private_context';
+  }
   if (plan.planner === 'fallback') return 'planner_fallback';
   if (step.action === 'agent.execute') {
-    if (!recognized(step.instruction) || (plan.planner === 'model' && !recognized(goal))) return 'uncertain';
+    // An explicit, single local chat does not need the planner's verb heuristic.
+    // The same owner, sensitive-content, file, session and grant checks still apply.
+    const direct =
+      plan.template === 'runtime' &&
+      plan.planner === 'local' &&
+      step.direct === true &&
+      step.instruction === plan.goal &&
+      plan.steps.length === 2;
+    if (!direct && (!recognized(step.instruction) || (plan.planner === 'model' && !recognized(goal))))
+      return 'uncertain';
   }
   return null;
 }

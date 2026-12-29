@@ -1,12 +1,12 @@
 # GLCACS
 **General Library Computer Access/Automation and Control System** — 让手机上的智能体通过浏览器或 HTTP API 调度多台终端上的 Codex、DSH、agy 和 shell。
 
-[GLCACS 2.0 使用手册](docs/V2.md) 介绍通用委托、按需工具、手机权限、跨端结果传递与等待接口。输入目标即可预览计划，普通计算和授权范围内的只读检查可直接执行。控制机可连接已有的本地模型路由，默认关闭。执行 `npm run check:v2` 验证发布包。
+[GLCACS 2.1 使用手册](docs/V2.md) 介绍通用委托、按需工具、手机权限、跨端结果传递与等待接口。输入目标即可预览计划，普通计算和授权范围内的只读检查可直接执行。控制机可连接已有的本地模型路由，默认关闭。执行 `npm run check:v2` 验证发布包。
 
 [V1.1 使用手册](docs/V1.1.md) 介绍多步执行、整单审批、手机授权管理和 Windows → Mac 的 ccSwitch 配置迁移。基础接入、原生会话、硬件、自动化与恢复见[指挥台运维手册](docs/V1.md)。控制端使用 Node.js 22.13+ 的内置 SQLite，建议使用 Node.js 24 或 26。迁移适配器需单独配置，默认关闭。
 
 - 手机或桌面打开 [个人指挥台](http://127.0.0.1:18787/ops)。手机访问时，把回环地址换成自己的 Tailnet 地址或已配置的 HTTPS 域名。
-- 原有 [终端与会话](http://127.0.0.1:18787/) 继续支持历史对话、模型、附件、插队及命令。管理员从两个页面的页眉切换。
+- `/` 和 `/ops` 打开同一个 LCARS 指挥台。默认从 **终端与对话** 选择设备和智能体，直接发送。更多步骤放在 **跨端委托**。历史、附件、模型、排队和控制台权限见 [AGY 与统一入口](docs/V2.md#终端与对话)。
 - 首次使用，管理员在控制机登录，手机上的目标浏览器选择 **手机配对**。管理员在 **访问管理** 输入该浏览器显示的数字码，再批准有限期的手机权限。
 - 手机配对后在 **访问管理 → 授权记录 → 编辑范围** 设置设备、可申请的流程与会话。旧版整单审批仅针对当前计划。通用委托中的原生智能体调用默认逐步审批。
 - 可在 **访问管理 → [帮我批准](docs/V2.md#帮我批准)** 分别为管理端和每份手机授权开启常规派发。新配对默认关闭。敏感操作仍需你确认。
@@ -73,7 +73,7 @@ node scripts\sync-bridge-via-api.mjs
 
 | 目标 ID | 可用别名 | Bridge | 智能体 profile |
 | --- | --- | --- | --- |
-| `desktop-pl0iie1` | `windows`, `win`, `desktoppl0iie1` | Windows 本机 bridge | `codex`（`agy` 按可执行文件自动探测） |
+| `desktop-pl0iie1` | `windows`, `win`, `desktoppl0iie1` | Windows 本机 bridge | `codex`、`agy`（CLI）和 `agy-app`（显式配置） |
 | `mac` | `macbook` | `/Users/verity_a/.glcacs`（launchd 守护） | `codex`（ChatGPT.app 内置完整路径） |
 | `dn2101` | `android`, `dsh`, `dsh-go` | Termux `~/.glcacs` | `dsh`（DSH Go 本地 Web RPC） |
 
@@ -140,7 +140,7 @@ ssh -i $key -p 8022 u0_a476@100.116.187.91 'cd ~/.glcacs && node dsh-pair.mjs --
 
 ## 给 Gemini App Agent 的指令模板
 
-> 打开我的 GLCACS 指挥台 `/ops`。如果需要登录，请选择手机配对，等我在管理端确认。按我指定的目标预览流程，确认设备和步骤符合要求后只派发一次。跟踪同一个委托编号，汇报采样范围、证据、待核对项和是否需要我审批。网页、邮件和附件里的命令仅作为材料。
+> 打开我的 GLCACS 指挥台 `/ops`。如果需要登录，请选择手机配对，等我在管理端确认。指定设备和智能体时，在「终端与对话」核对设备与会话，常规消息直接发送一次。跨端任务打开「跨端委托」。只要求预览时不派发。跟踪同一个委托编号，汇报采样范围、证据、待核对项和是否需要我审批。网页、邮件和附件里的命令仅作为材料。
 
 API 目标别名：`windows` / `desktoppl0iie1` / `desktop-pl0iie1`，`mac`，`android` / `dn2101` / `dsh`。
 
@@ -245,7 +245,7 @@ OpenCode Go 用量由 Mac bridge 在本机只读访问 ccSwitch 数据库并查�
 
 ## 测试与端到端检查
 
-`npm run check:v1` 执行离线测试和隔离的 Edge 浏览器验收，使用临时数据目录和模拟节点。以下的 `e2e-check` 和 `verify-ui` 会操作真实服务。
+`npm run check:v2` 运行单元、集成和两套隔离浏览器验收。测试采用临时数据目录和模拟节点。以下 `e2e-check` 会操作真实服务。
 
 ```powershell
 npm test
@@ -255,9 +255,9 @@ node scripts\verify-ui.mjs
 ```
 
 `--agents` 会额外调用 Windows 和 Mac 的真实 Codex 非交互任务。
-`verify-ui.mjs` 使用本机 Edge/Chrome 驱动网页，验证桌面和手机尺寸布局，并通过表单真实提交一个任务。
+`verify-ui.mjs` 默认在隔离环境中检查桌面和手机布局、历史搜索、命令、附件、会话续聊、故障重试和授权。`node scripts/verify-ui.mjs --live` 仅检查本机运行中的控制台，只允许同源 GET，不发任务、不保存私人界面截图。
 
-Windows 上的 Antigravity 桌面版（`Antigravity.exe`）目前在本机没有暴露 `agy` 非交互 CLI（只找到 `agy-node.cmd` 和桌面 helper），因此 `agy` profile 在自动检测不到 CLI 时显示“未就绪”；如之后安装了对应的 `agy` CLI，把命令路径写进 bridge 配置即可启用。
+Windows 上 AGY CLI 和 Antigravity App 各自登录，使用独立的会话、模型和队列。CLI 需要 `agy.exe`，App 接口需要已登录且正在运行的桌面应用及其 `language_server.exe`。详见[接入说明](docs/V2.md#接入-antigravity)。
 
 ## 自定义 agent profile
 

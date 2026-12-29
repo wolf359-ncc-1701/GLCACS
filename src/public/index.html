@@ -1,264 +1,792 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>GLCACS 控制台</title>
-  <link rel="icon" type="image/svg+xml" href="/glcacs-icon.svg">
-  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/styles.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <img src="/glcacs.svg" alt="GLCACS" width="135" height="30">
-      <a class="small-button" href="/ops">指挥台 ↗</a>
-    </div>
-    <div class="topbar-status">
-      <span id="connection-badge" class="status-pill neutral">连接中</span>
-      <button id="header-refresh" type="button" class="icon-button" title="刷新状态" aria-label="刷新状态">
-        <i data-lucide="refresh-cw"></i>
-      </button>
-      <button id="logout-button" type="button" class="icon-button" title="清除本页访问密钥" aria-label="清除本页访问密钥">
-        <i data-lucide="wifi-off"></i>
-      </button>
-    </div>
-  </header>
-  <main class="layout">
-    <aside class="left-pane">
-      <section class="pane-section" aria-labelledby="devices-heading">
-        <div class="section-heading">
-          <h2 id="devices-heading">目标设备</h2>
-          <span id="online-summary" class="muted">0 / 3 在线</span>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>GLCACS · 统一指挥台</title>
+    <link rel="icon" type="image/svg+xml" href="/glcacs-icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/ops.css" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/ops.js"></script>
+  </head>
+  <body>
+    <div class="chrome">
+      <header>
+        <div class="brand">
+          <img src="/glcacs.svg" alt="GLCACS" width="162" height="36" />
+          <span>统一指挥台</span>
         </div>
-        <div id="device-list" class="device-list" aria-label="设备列表"></div>
-      </section>
-      <section class="pane-section composer-section" aria-labelledby="compose-heading">
-        <div class="section-heading">
-          <h2 id="compose-heading">下发任务</h2>
+        <div class="toprail" aria-hidden="true">
+          <i></i><i></i><i></i>
+          <div class="bank"><b></b><b></b><b></b><b></b><b></b><b></b></div>
         </div>
-        <form id="task-form" name="taskForm" autocomplete="off">
-          <label for="target-select">目标设备</label>
-          <select id="target-select" name="target" required></select>
-          <fieldset class="mode-switch">
-            <legend>执行方式</legend>
-            <label class="segment">
-              <input type="radio" name="kind" value="agent" checked>
-              <i data-lucide="bot"></i>
-              <span>智能体任务</span>
-            </label>
-            <label class="segment">
-              <input type="radio" name="kind" value="command">
-              <i data-lucide="terminal"></i>
-              <span>终端命令</span>
-            </label>
-          </fieldset>
-          <div id="agent-field">
-            <label for="agent-select">智能体</label>
-            <select id="agent-select" name="agent"></select>
-          </div>
-          <div id="session-controls" class="session-controls">
-            <div class="session-subhead">
-              <h3>历史对话与模型</h3>
-              <button id="refresh-sessions-button" type="button" class="small-button">刷新对话</button>
-            </div>
-            <label for="session-select">历史对话选择器</label>
-            <select id="session-select" name="sessionId">
-              <option value="__new__">新建对话（默认）</option>
-            </select>
-            <p id="session-count-label" class="muted session-count">选择设备后自动加载历史对话</p>
-            <label for="session-title-input">或直接输入对话标题</label>
-            <input id="session-title-input" name="sessionTitle" type="text" placeholder="例如：云运动（已有同名对话会续发）">
-            <div class="inline-action-row">
-              <input id="session-search-input" type="search" placeholder="搜索对话标题或内容" aria-label="搜索历史对话">
-              <button id="search-sessions-button" type="button" class="small-button">搜索对话</button>
-            </div>
-            <div class="button-row">
-              <button id="load-history-button" type="button" class="small-button">查看对话历史</button>
-              <button id="session-state-button" type="button" class="small-button">对话状态</button>
-              <button id="cancel-session-button" type="button" class="small-button">取消当前轮</button>
-            </div>
-            <label for="model-select">模型选择器</label>
-            <div class="inline-action-row">
-              <select id="model-select" name="model"></select>
-              <button id="load-models-button" type="button" class="small-button">刷新模型</button>
-            </div>
-            <label for="model-custom-input">自定义模型 ID（可选，优先于下拉框）</label>
-            <input id="model-custom-input" type="text" placeholder="例如：ccs-opencode/deepseek-v4.1-flash">
-            <label for="reasoning-effort-select">思考档位（reasoning_effort）</label>
-            <select id="reasoning-effort-select" name="reasoningEffort">
-              <option value="">模型默认</option>
-              <option value="none">none（关闭思考）</option>
-              <option value="minimal">minimal</option>
-              <option value="low">low（轻量）</option>
-              <option value="medium">medium</option>
-              <option value="high">high（深入）</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max（最大）</option>
-              <option value="ultra">ultra（极限）</option>
-            </select>
-            <label for="provider-input">模型提供方（可选）</label>
-            <input id="provider-input" name="modelProvider" type="text" placeholder="留空使用默认提供方">
-            <label for="delivery-mode-select">发送方式（排队 / 插队）</label>
-            <select id="delivery-mode-select" name="mode">
-              <option value="queue">排队（当前轮完成后执行）</option>
-              <option value="steer">插队（优先引导 / 打断当前轮）</option>
-            </select>
-            <div id="permission-field" hidden>
-              <label for="permission-select">工具权限预设（DSH）</label>
-              <div class="inline-action-row">
-                <select id="permission-select"></select>
-                <button id="apply-permission-button" type="button" class="small-button">应用权限</button>
-              </div>
-            </div>
-            <div id="preset-controls" class="preset-controls">
-              <div class="session-subhead">
-                <h3>常用组合预设</h3>
-                <button id="refresh-presets-button" type="button" class="small-button">刷新预设</button>
-              </div>
-              <label for="preset-select">预设列表</label>
-              <div class="inline-action-row">
-                <select id="preset-select">
-                  <option value="">暂无预设</option>
-                </select>
-                <button id="apply-preset-button" type="button" class="small-button">应用预设</button>
-              </div>
-              <label for="preset-name-input">保存当前组合</label>
-              <div class="inline-action-row">
-                <input id="preset-name-input" type="text" placeholder="预设名称，如：云运动-DeepSeek">
-                <button id="save-preset-button" type="button" class="small-button">保存预设</button>
-              </div>
-              <div class="button-row">
-                <button id="delete-preset-button" type="button" class="small-button">删除选中预设</button>
-              </div>
+        <div class="session" id="session" hidden>
+          <span id="role"></span><span id="connection-badge" class="status-pill"></span>
+          <button id="refresh">刷新</button><button id="logout">退出</button>
+        </div>
+      </header>
+      <div id="login" hidden>
+        <form class="login stack" id="login-form">
+          <div class="stamp">ACCESS CONTROL　/　01</div>
+          <h1>连接指挥台</h1>
+          <label
+            >访问密钥<input type="password" required autocomplete="off" id="login-key" maxlength="256"
+          /></label>
+          <button class="primary">连接</button>
+          <small>支持管理员密钥和手机临时授权。请勿在聊天和截图中分享密钥。</small>
+          <div class="pairbox">
+            <button type="button" id="start-pair">手机配对</button>
+            <div id="pair" hidden>
+              <p>在已登录的管理端打开「访问管理」，输入下方数字码。</p>
+              <strong id="pair-code"></strong>
+              <small>3 分钟内有效。请保持此页打开，批准后自动连接。</small>
+              <button type="button" id="stop-pair">停止等待</button>
             </div>
           </div>
-          <div id="prompt-field">
-            <label for="prompt-input">任务指令 / 会话消息</label>
-            <textarea id="prompt-input" name="prompt" rows="5" placeholder="给所选终端上的智能体下达任务"></textarea>
-            <label for="files-input">发送文件（可选，可多选）</label>
-            <input id="files-input" name="files" type="file" multiple>
-            <p id="file-summary" class="muted session-count"></p>
-          </div>
-          <div id="command-field" hidden>
-            <label for="command-input">终端命令</label>
-            <textarea id="command-input" name="command" rows="4" placeholder="要执行的 shell 命令"></textarea>
-          </div>
-          <div class="form-grid-two">
-            <div>
-              <label for="cwd-input">工作目录（可选）</label>
-              <input id="cwd-input" name="cwd" type="text" placeholder="默认目录">
-            </div>
-            <div>
-              <label for="timeout-input">超时（秒）</label>
-              <input id="timeout-input" name="timeoutSec" type="number" min="5" max="7200" value="900">
-            </div>
-          </div>
-          <button id="run-button" class="button primary full-width" type="submit">
-            <i data-lucide="play"></i>
-            <span>运行任务</span>
-          </button>
-          <p id="form-message" class="form-message" role="status"></p>
         </form>
-      </section>
-    </aside>
-    <section class="work-pane" aria-labelledby="tasks-heading">
-      <div class="section-heading work-heading">
-        <h2 id="tasks-heading">任务队列</h2>
-        <div class="heading-actions">
-          <label class="sr-only" for="status-filter">任务状态筛选</label>
-          <select id="status-filter" name="statusFilter" class="compact-select">
-            <option value="">全部状态</option>
-            <option value="queued">排队中</option>
-            <option value="running">运行中</option>
-            <option value="succeeded">已完成</option>
-            <option value="failed">失败</option>
-            <option value="cancelled">已取消</option>
-            <option value="timeout">超时</option>
-          </select>
-        </div>
       </div>
-      <div class="view-tabs" role="tablist" aria-label="右侧视图">
-        <button id="tab-task-detail" type="button" role="tab" aria-selected="true" class="view-tab active">任务详情</button>
-        <button id="tab-session-history" type="button" role="tab" aria-selected="false" class="view-tab">对话记录</button>
-      </div>
-      <div class="task-workspace" id="task-view-panel">
-        <div id="task-list" class="task-list" aria-label="任务列表"></div>
-        <article class="task-detail" aria-labelledby="detail-title">
-          <div class="detail-toolbar">
-            <div class="detail-title-group">
-              <span id="detail-status" class="status-pill neutral">空闲</span>
-              <h3 id="detail-title">未选择任务</h3>
-            </div>
-            <div class="heading-actions">
-              <button id="cancel-button" type="button" class="icon-button danger" title="取消选中任务" aria-label="取消选中任务" hidden>
-                <i data-lucide="square"></i>
-              </button>
-              <button id="copy-id-button" type="button" class="icon-button" title="复制任务 ID" aria-label="复制任务 ID" disabled>
-                <i data-lucide="copy"></i>
-              </button>
-            </div>
+      <div id="message" role="status" hidden></div>
+      <div class="frame" id="frame" hidden>
+        <aside>
+          <svg class="elbow" viewBox="0 0 198 76" aria-hidden="true" preserveAspectRatio="none">
+            <path d="M0 76V56Q0 0 56 0H198V17H171Q143 17 143 45V76H134V68H126V76Z" fill="currentColor" />
+          </svg>
+          <span class="rail-name">CONTROL</span>
+          <nav aria-label="指挥台导航">
+            <button data-page="direct" aria-pressed="true"><b>01</b>终端与对话</button>
+            <button data-page="home"><b>02</b>跨端委托</button>
+            <button data-page="history"><b>03</b>运行记录</button>
+            <button data-page="hardware"><b>04</b>硬件监测</button>
+            <button data-page="memory" data-admin><b>05</b>记忆库</button>
+            <button data-page="rules" data-admin><b>06</b>自动化</button>
+            <button data-page="access" data-admin><b>07</b>访问管理</button>
+          </nav>
+          <div class="railbottom">
+            <div class="rail-fins" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="stamp">NODE LINK</div>
+            <strong id="count">–</strong><span id="lastseen"></span>
           </div>
-          <section id="final-answer-panel" class="final-answer-panel" aria-labelledby="final-answer-heading" hidden>
-            <div class="final-answer-head">
-              <div class="final-answer-title-group">
-                <h4 id="final-answer-heading">最终答复</h4>
-                <span id="final-answer-source" class="muted final-answer-source"></span>
-              </div>
-              <button id="copy-final-answer-button" type="button" class="small-button final-answer-copy" disabled>
-                <i data-lucide="copy"></i>
-                <span id="copy-final-answer-label">复制最终回复</span>
-              </button>
+        </aside>
+        <main>
+          <div class="headline">
+            <div class="spine" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div>
+              <div class="stamp" id="eyebrow">MISSION CONTROL</div>
+              <h1 id="title">终端与对话</h1>
             </div>
-            <pre id="final-answer" class="final-answer-text" aria-live="polite"></pre>
-            <p id="final-answer-empty" class="final-answer-empty" hidden></p>
+            <button id="inbox" class="pill">通知</button>
+          </div>
+          <div id="paused" role="status" class="approval" hidden>
+            控制机已暂停派发。已启动的任务可能仍在执行，审批和超时继续计时。
+          </div>
+          <section id="notices-panel" class="panel" hidden>
+            <div class="row">
+              <h2>通知中心</h2>
+              <button id="notify">启用浏览器提醒</button>
+            </div>
+            <div id="notices"></div>
           </section>
-          <dl id="detail-meta" class="detail-meta"></dl>
-          <div id="detail-input-wrap" class="detail-block" hidden>
-            <h4 id="detail-input-label">任务内容</h4>
-            <pre id="detail-input" class="input-preview"></pre>
-          </div>
-          <details id="process-log-disclosure" class="detail-block output-block log-disclosure">
-            <summary>
-              <span id="process-log-title">过程日志与工具调用</span>
-              <span id="process-log-meta" class="muted"></span>
-            </summary>
-            <pre id="task-output" tabindex="0">选择左侧任务或提交新任务查看结果。</pre>
-          </details>
-          <div id="detail-error" class="error-banner" role="alert" hidden></div>
-        </article>
+          <section data-view="direct" id="direct" hidden aria-label="终端与对话">
+            <div class="selector-rack">
+              <div class="node-line">
+                <span class="cab-label">目标设备</span>
+                <select id="target-select" name="target" hidden aria-label="目标设备"></select>
+                <div id="device-list" role="group" aria-label="目标设备"></div>
+                <span id="online-summary" class="muted"></span>
+              </div>
+              <div class="channel-line">
+                <span class="cab-label">执行方式</span>
+                <div id="agent-field">
+                  <select id="agent-select" name="agent" hidden aria-label="智能体"></select>
+                  <div id="channels" role="group" aria-label="智能体与终端"></div>
+                </div>
+                <div hidden>
+                  <input type="radio" name="kind" value="agent" checked />
+                  <input type="radio" name="kind" value="command" />
+                </div>
+                <button id="options" type="button" data-admin aria-label="执行设置">
+                  <span>执行</span>设置
+                </button>
+              </div>
+            </div>
+            <div id="desk">
+              <div id="navigator">
+                <div class="index-switch" role="group" aria-label="记录类型">
+                  <button type="button" id="browse-sessions" aria-pressed="true">历史对话</button>
+                  <button type="button" id="browse-tasks" aria-pressed="false">任务队列</button>
+                  <button type="button" id="close-index" class="narrow" aria-label="关闭列表">×</button>
+                </div>
+                <div id="dialog-index">
+                  <div class="search-bar" data-admin>
+                    <input
+                      type="search"
+                      id="session-search-input"
+                      placeholder="搜索标题或内容"
+                      aria-label="搜索历史对话"
+                    />
+                    <button id="search-sessions-button" type="button">搜索</button>
+                  </div>
+                  <div id="session-list" aria-label="可用会话"></div>
+                  <button id="more-sessions" type="button" hidden>加载更多</button>
+                  <div class="index-foot">
+                    <span id="session-count-label" role="status"></span>
+                    <button id="refresh-sessions-button" data-admin type="button">刷新</button>
+                  </div>
+                </div>
+                <div id="job-index" hidden>
+                  <div data-admin>
+                    <select
+                      id="status-filter"
+                      name="statusFilter"
+                      class="compact-select"
+                      aria-label="筛选任务状态"
+                    >
+                      <option value="">全部状态</option>
+                      <option value="waiting_human">等待人工</option>
+                      <option value="unknown">状态未知</option>
+                      <option value="recovering">恢复中</option>
+                      <option value="queued">排队中</option>
+                      <option value="running">运行中</option>
+                      <option value="succeeded">已完成</option>
+                      <option value="failed">失败</option>
+                      <option value="cancelled">已取消</option>
+                      <option value="timeout">超时</option>
+                    </select>
+                  </div>
+                  <div id="task-list" class="task-list" aria-label="任务列表"></div>
+                </div>
+              </div>
+              <div id="station">
+                <div class="station-head">
+                  <button
+                    id="toggle-index"
+                    type="button"
+                    class="narrow"
+                    aria-expanded="false"
+                    aria-controls="navigator"
+                  >
+                    记录
+                  </button>
+                  <strong id="thread-caption">新建对话</strong>
+                  <div class="view-tabs" role="tablist" aria-label="当前内容" data-admin>
+                    <button id="tab-task-detail" type="button" role="tab" aria-selected="true">
+                      任务详情
+                    </button>
+                    <button id="tab-session-history" type="button" role="tab" aria-selected="false">
+                      对话记录
+                    </button>
+                  </div>
+                  <button id="new-thread" type="button">＋ 新对话</button>
+                </div>
+                <div class="readout" id="readout">
+                  <section id="standby">
+                    <div class="standby-top">
+                      <span id="route-label"></span><i></i><span id="route-state">LINK</span>
+                    </div>
+                    <div id="system-diagram" aria-hidden="true"></div>
+                    <div id="standby-legend">
+                      <strong id="standby-title">新建对话</strong>
+                      <p id="standby-copy">选择历史对话，或直接输入消息。</p>
+                    </div>
+                  </section>
+                  <div id="task-view-panel" hidden>
+                    <article class="task-detail" aria-labelledby="detail-title">
+                      <div class="detail-toolbar">
+                        <div class="detail-title-group">
+                          <span id="detail-status" class="status-pill neutral">空闲</span>
+                          <h3 id="detail-title">未选择任务</h3>
+                        </div>
+                        <div class="heading-actions">
+                          <button
+                            id="cancel-button"
+                            type="button"
+                            class="icon-button danger"
+                            title="取消选中任务"
+                            aria-label="取消选中任务"
+                            hidden
+                          >
+                            <i data-lucide="square"></i>
+                          </button>
+                          <button
+                            id="copy-id-button"
+                            type="button"
+                            class="icon-button"
+                            title="复制任务 ID"
+                            aria-label="复制任务 ID"
+                            disabled
+                          >
+                            <i data-lucide="copy"></i>
+                          </button>
+                        </div>
+                      </div>
+                      <section
+                        id="final-answer-panel"
+                        class="final-answer-panel"
+                        aria-labelledby="final-answer-heading"
+                        hidden
+                      >
+                        <div class="final-answer-head">
+                          <div class="final-answer-title-group">
+                            <h4 id="final-answer-heading">最终答复</h4>
+                            <span id="final-answer-source" class="muted final-answer-source"></span>
+                          </div>
+                          <button
+                            id="copy-final-answer-button"
+                            type="button"
+                            class="small-button final-answer-copy"
+                            disabled
+                          >
+                            <i data-lucide="copy"></i>
+                            <span id="copy-final-answer-label">复制最终回复</span>
+                          </button>
+                        </div>
+                        <pre id="final-answer" class="final-answer-text" aria-live="polite"></pre>
+                        <p id="final-answer-empty" class="final-answer-empty" hidden></p>
+                      </section>
+                      <details id="meta-fold">
+                        <summary>执行参数</summary>
+                        <dl id="detail-meta" class="detail-meta"></dl>
+                      </details>
+                      <div id="detail-input-wrap" class="detail-block" hidden>
+                        <h4 id="detail-input-label">任务内容</h4>
+                        <pre id="detail-input" class="input-preview"></pre>
+                      </div>
+                      <details id="process-log-disclosure" class="detail-block output-block log-disclosure">
+                        <summary>
+                          <span id="process-log-title">过程日志与工具调用</span>
+                          <span id="process-log-meta" class="muted"></span>
+                        </summary>
+                        <pre id="task-output" tabindex="0">选择左侧任务或提交新任务查看结果。</pre>
+                      </details>
+                      <div id="detail-error" class="error-banner" role="alert" hidden></div>
+                    </article>
+                  </div>
+                  <section
+                    id="session-history-panel"
+                    class="session-history-panel"
+                    aria-labelledby="history-session-title"
+                    hidden
+                  >
+                    <div class="history-header">
+                      <h3 id="history-session-title">未选择对话</h3>
+                      <div class="heading-actions">
+                        <button id="refresh-history-button" type="button" class="small-button">
+                          刷新记录
+                        </button>
+                        <button id="older-history-button" type="button" class="small-button" disabled>
+                          更早消息
+                        </button>
+                      </div>
+                    </div>
+                    <p id="history-status" class="muted history-status"></p>
+                    <div id="session-history-transcript" class="session-transcript" tabindex="0">
+                      请选择历史对话。
+                    </div>
+                    <details id="session-queue">
+                      <summary>会话状态与队列</summary>
+                      <div class="button-row">
+                        <button id="session-state-button" type="button">查询状态</button
+                        ><button type="button" id="cancel-session-button">取消当前轮</button>
+                      </div>
+                      <pre id="session-state-output" class="session-state-pre">-</pre>
+                    </details>
+                    <div id="pending-questions-box" class="pending-questions"></div>
+                  </section>
+
+                  <section id="phone-result" hidden></section>
+                </div>
+                <form id="task-form" autocomplete="off">
+                  <div id="session-controls">
+                    <select id="session-select" name="sessionId" hidden aria-label="当前对话">
+                      <option value="__new__">新建对话</option>
+                    </select>
+                    <div class="models-row" data-admin>
+                      <select id="model-select" aria-label="模型" title="模型"></select>
+                      <select
+                        id="reasoning-effort-select"
+                        name="reasoningEffort"
+                        aria-label="思考档位"
+                        title="思考档位"
+                      >
+                        <option value="">思考 · 默认</option>
+                        <option value="none">none（关闭思考）</option>
+                        <option value="minimal">minimal</option>
+                        <option value="low">low（轻量）</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high（深入）</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="max">max（最大）</option>
+                        <option value="ultra">ultra（极限）</option>
+                      </select>
+
+                      <select id="delivery-mode-select" aria-label="发送方式" title="发送方式">
+                        <option value="queue">排队</option>
+                        <option value="steer">插队</option>
+                      </select>
+                    </div>
+                    <div id="channel-note" class="muted"></div>
+                    <div id="app-readiness" role="status" hidden>
+                      <span id="app-warning"></span>
+                      <button id="retry-app" type="button">重新检查</button>
+                    </div>
+                  </div>
+                  <div class="composer-bar">
+                    <div id="prompt-field">
+                      <textarea
+                        id="prompt-input"
+                        rows="2"
+                        aria-label="会话消息"
+                        placeholder="输入消息，或选择历史对话继续"
+                      ></textarea>
+                    </div>
+                    <div id="command-field" hidden>
+                      <textarea
+                        id="command-input"
+                        rows="2"
+                        spellcheck="false"
+                        aria-label="终端命令"
+                        placeholder="输入命令，在当前设备执行"
+                      ></textarea>
+                    </div>
+                    <div id="send-actions">
+                      <input id="files-input" type="file" name="files" multiple hidden />
+                      <button type="button" id="attach" aria-label="添加附件" title="添加附件">
+                        <svg
+                          width="21"
+                          height="21"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          stroke-width="1.9"
+                          stroke-linecap="round"
+                        >
+                          <path d="M20 11 10 21a6 6 0 0 1-8-8L13 2a4 4 0 0 1 6 6L8 19a2 2 0 0 1-3-3L15 6" />
+                        </svg>
+                      </button>
+                      <button id="run-button" class="primary" type="submit">
+                        <span>发送</span
+                        ><svg
+                          width="19"
+                          height="19"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
+                          stroke-width="2.1"
+                        >
+                          <path d="M3 12h17m-7-7 7 7-7 7" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="composer-foot">
+                    <span id="file-summary"></span
+                    ><button id="clear-files" type="button" hidden>移除附件</button>
+                    <p id="form-message" class="form-message" role="status"></p>
+                    <span class="shortcut">Ctrl / ⌘ + Enter</span>
+                  </div>
+                </form>
+              </div>
+            </div>
+            <dialog id="options-dialog" aria-labelledby="options-heading">
+              <p id="option-feedback" role="status"></p>
+              <div class="row">
+                <h2 id="options-heading">执行设置</h2>
+                <button id="close-options" type="button">完成</button>
+              </div>
+              <div class="form-grid-two">
+                <div>
+                  <label for="cwd-input">工作目录（可选）</label>
+                  <input id="cwd-input" name="cwd" type="text" placeholder="默认目录" />
+                </div>
+                <div>
+                  <label for="timeout-input">超时（秒）</label>
+                  <input id="timeout-input" name="timeoutSec" type="number" min="5" max="7200" value="900" />
+                </div>
+              </div>
+
+              <div id="agent-options">
+                <label for="session-title-input">按标题续聊或新建</label>
+                <div class="inline-action-row">
+                  <input id="session-title-input" placeholder="同名对话将续发" /><button
+                    id="load-history-button"
+                    type="button"
+                  >
+                    查看记录
+                  </button>
+                </div>
+                <label for="model-custom-input">自定义模型 ID · 优先使用</label>
+                <div class="inline-action-row">
+                  <input id="model-custom-input" placeholder="留空使用所选模型" /><button
+                    type="button"
+                    id="load-models-button"
+                  >
+                    刷新模型
+                  </button>
+                </div>
+                <div id="provider-field">
+                  <label for="provider-input">模型提供方</label
+                  ><input id="provider-input" placeholder="留空使用默认提供方" />
+                </div>
+                <div id="permission-field" hidden>
+                  <label for="permission-select">工具权限预设（DSH）</label>
+                  <div class="inline-action-row">
+                    <select id="permission-select"></select>
+                    <button id="apply-permission-button" type="button" class="small-button">应用权限</button>
+                  </div>
+                </div>
+                <div id="preset-controls" class="preset-controls">
+                  <div class="session-subhead">
+                    <h3>常用组合预设</h3>
+                    <button id="refresh-presets-button" type="button" class="small-button">刷新预设</button>
+                  </div>
+                  <label for="preset-select">预设列表</label>
+                  <div class="inline-action-row">
+                    <select id="preset-select">
+                      <option value="">暂无预设</option>
+                    </select>
+                    <button id="apply-preset-button" type="button" class="small-button">应用预设</button>
+                  </div>
+                  <label for="preset-name-input">保存当前组合</label>
+                  <div class="inline-action-row">
+                    <input id="preset-name-input" type="text" placeholder="预设名称，如：云运动-DeepSeek" />
+                    <button id="save-preset-button" type="button" class="small-button">保存预设</button>
+                  </div>
+                  <div class="button-row">
+                    <button id="delete-preset-button" type="button" class="small-button">删除选中预设</button>
+                  </div>
+                </div>
+              </div>
+            </dialog>
+          </section>
+          <section data-view="home" hidden>
+            <div id="nodes" aria-label="设备状态"></div>
+            <div id="attention" hidden></div>
+            <div class="split">
+              <form id="composer" class="panel stack">
+                <div class="row">
+                  <h2>新建委托</h2>
+                  <button type="button" class="pill" id="voice">语音输入</button>
+                </div>
+                <label
+                  >任务目标<textarea
+                    id="goal"
+                    maxlength="3000"
+                    rows="3"
+                    placeholder="例如，在 Windows 汇总附件里的销量，再让 Mac 算各区占比"
+                  ></textarea>
+                </label>
+                <label
+                  >执行流程<select id="template">
+                    <option value="">自动选择</option>
+                    <option value="runtime">通用委托 · 按目标规划</option>
+                    <option value="briefing">三端晨检</option>
+                    <option value="hardware">硬件巡检</option>
+                    <option value="compose">多步执行 · 节点智能体</option>
+                    <option value="migrate">ccSwitch 配置迁移</option>
+                    <option value="git">Git 项目对照</option>
+                    <option value="verify">跨端文件校验</option>
+                    <option value="handoff">文件交接到收件箱</option>
+                    <option value="release" data-admin>三端交付与清单核验</option>
+                    <option value="collaborate">双智能体协作与复核</option>
+                  </select></label
+                >
+                <small id="scope-note" hidden></small>
+                <details id="run-options" hidden>
+                  <summary id="options-caption">指定节点、会话或附件</summary>
+                  <div id="compose-fields" class="stack">
+                    <label>执行节点<select id="worker"></select></label>
+                    <label id="session-field"
+                      >指定原生会话 ID（留空新建）<input
+                        id="worker-session"
+                        maxlength="160"
+                        autocomplete="off"
+                    /></label>
+                    <label id="bound-field">授权会话<select id="bound-session"></select></label>
+                    <div id="runtime-extra" class="stack" hidden>
+                      <label>任务附件（可选）<input id="runtime-file" type="file" /></label>
+                      <small
+                        >预览时上传至控制机。隔离计算只读取最多 96 KiB 的 UTF-8
+                        文本。其他附件可验件或经批准交给本机智能体。</small
+                      >
+                      <small id="runtime-services" hidden></small>
+                      <label
+                        >规划方式<select id="planner">
+                          <option value="auto">自动规划</option>
+                          <option value="local">跳过模型规划，申请本机执行</option>
+                        </select></label
+                      >
+                    </div>
+                  </div>
+                </details>
+                <div id="routing" class="columns" hidden>
+                  <label>第一端<select id="source"></select></label
+                  ><label>第二端<select id="destination"></select></label>
+                  <label id="recipient-field" hidden>第三端 · 收件<select id="recipient"></select></label>
+                </div>
+                <label id="project-field" hidden
+                  >各端已登记的项目 ID<input id="project" maxlength="48" placeholder="例如 glcacs"
+                /></label>
+                <label id="file-field" hidden
+                  >交付文件 · 最多 50 MiB<input id="attachment" type="file"
+                /></label>
+                <div id="bundle-fields" class="stack" hidden>
+                  <label>源文件<input id="source-file" type="file" /></label>
+                  <label>预览文件<input id="preview-file" type="file" /></label>
+                  <label>清单 · JSON<input id="manifest-file" type="file" accept=".json" /></label>
+                  <label
+                    >预期单位<select id="unit">
+                      <option>mm</option>
+                      <option>cm</option>
+                      <option>m</option>
+                      <option>in</option>
+                      <option value="unitless">无单位</option>
+                    </select></label
+                  >
+                  <details>
+                    <summary>如何生成交付清单</summary>
+                    <p>先在可信设备确认源文件、成品、预览和单位相符。项目目录下执行</p>
+                    <code>node scripts/bundle-manifest.mjs mm 源文件 成品 预览 manifest.json</code>
+                    <p>清单绑定文件摘要与声明的单位。请另行核实工程内容及尺寸。</p>
+                  </details>
+                </div>
+                <label id="context-field" hidden
+                  >随任务提供的记忆<select id="context">
+                    <option value="">不附加</option>
+                  </select></label
+                >
+                <small id="auto-note" hidden aria-live="polite"></small>
+                <small id="guidance">先预览设备与步骤。需要写入文件或调用智能体时，另行审批。</small>
+                <div id="launch">
+                  <button class="primary" id="preview">预览执行计划</button>
+                  <button class="primary" type="button" id="instant" hidden>直接执行</button>
+                </div>
+                <small role="status" id="planning" hidden>正在生成计划…</small>
+                <div id="plan" hidden></div>
+                <button type="button" class="primary" id="submit-job" hidden>确认派发</button>
+              </form>
+              <div class="panel stack side">
+                <div class="row">
+                  <h2>最近委托</h2>
+                  <button id="all-jobs">全部记录 →</button>
+                </div>
+                <div id="recent"></div>
+              </div>
+            </div>
+          </section>
+          <section data-view="history" hidden>
+            <div class="panel" data-admin>
+              <h2>运行统计</h2>
+              <div id="metrics"></div>
+            </div>
+            <div class="panel">
+              <h2>工作流</h2>
+              <div id="jobs"></div>
+              <button id="more-jobs" hidden>加载更多</button>
+            </div>
+          </section>
+          <section id="detail" class="panel" tabindex="-1" hidden></section>
+          <section data-view="hardware" hidden>
+            <div class="panel">
+              <div class="row">
+                <h2>节点遥测</h2>
+                <button id="sample">预览硬件巡检</button>
+              </div>
+              <p>显示最近一次采样。电池读数由节点本机获取，无法读取时显示为未检测。</p>
+              <div id="meters"></div>
+            </div>
+            <div class="panel">
+              <h2>外接传感器</h2>
+              <div id="sensors"></div>
+            </div>
+          </section>
+          <section data-view="memory" hidden>
+            <div class="split">
+              <form id="memory-form" class="panel stack">
+                <h2>记录一条事实</h2>
+                <label
+                  >范围<select id="space">
+                    <option value="project">项目</option>
+                    <option value="personal">个人</option>
+                    <option value="device">设备</option>
+                    <option value="experience">经验</option>
+                  </select></label
+                >
+                <label>标题<input id="note-title" maxlength="100" required /></label>
+                <label>内容<textarea id="note-text" maxlength="4000" rows="5" required></textarea></label>
+                <label>来源<input id="source-note" maxlength="160" placeholder="例如，设计规范 V2" /></label>
+                <small>只在明确选择后附加到智能体委托。请勿保存密钥或密码。</small>
+                <div class="row">
+                  <button class="primary" id="save-note">保存记忆</button
+                  ><button type="reset">清空表单</button>
+                </div>
+              </form>
+              <div class="panel stack">
+                <label>检索记忆<input type="search" id="search" placeholder="标题、正文或来源" /></label>
+                <div id="notes"></div>
+              </div>
+            </div>
+          </section>
+
+          <section data-view="rules" hidden>
+            <div class="split">
+              <form class="panel stack" id="rule-form">
+                <h2>添加触发条件</h2>
+                <label
+                  >触发方式<select id="trigger">
+                    <option value="daily">每天一次</option>
+                    <option value="offline">设备离线</option>
+                    <option value="threshold">传感器超出阈值</option>
+                  </select></label
+                >
+                <label id="at-field"
+                  >时间 · 控制机本地时间<input id="rule-at" type="time" value="08:00"
+                /></label>
+                <div id="sensor-fields" hidden>
+                  <label>传感器 ID<input id="rule-sensor" /></label
+                  ><label>数值大于<input type="number" step="any" id="above" /></label>
+                </div>
+                <label
+                  >只读流程<select id="safe-template">
+                    <option value="briefing">三端晨检</option>
+                    <option value="hardware">硬件巡检</option>
+                  </select></label
+                >
+                <small>每日只补跑当天一次。事件从正常变为异常时触发，恢复前不重复提醒。</small>
+                <button class="primary" id="save-rule">保存并启用</button>
+              </form>
+              <div class="panel">
+                <h2>已启用规则</h2>
+                <div id="rules-list"></div>
+              </div>
+            </div>
+          </section>
+          <section data-view="access" hidden>
+            <section
+              class="panel stack"
+              id="approval-settings"
+              data-admin
+              hidden
+              aria-labelledby="approval-title"
+            >
+              <h2 id="approval-title">帮我批准</h2>
+              <small
+                >新委托中的常规 Codex / DSH
+                任务、分析复核和本人附件交接可自动批准。智能体按本机权限运行，可能修改文件或产生费用。敏感操作、续接会话和交给智能体的附件仍需你确认。</small
+              >
+              <div id="approval-list"></div>
+              <small
+                >仅在原授权范围内生效。新配对或更改授权范围后默认关闭。关闭后，已发出的任务继续运行，待审批任务不会自动放行。</small
+              >
+            </section>
+            <form class="panel stack pairing" id="pair-form">
+              <h2>手机配对</h2>
+              <small
+                >在目标浏览器打开本页，选择「手机配对」。只输入自己正在操作的设备显示的数字码。初次配对只允许巡检与申请协作。配对后可在「授权记录」编辑设备、流程和会话。</small
+              >
+              <div class="pair-line">
+                <label
+                  >手机数字码<input
+                    id="pair-input"
+                    inputmode="numeric"
+                    autocomplete="off"
+                    required
+                    pattern="[0-9 ]{10,12}"
+                    maxlength="12"
+                    placeholder="00000 00000"
+                /></label>
+                <label>名称<input id="pair-label" maxlength="48" value="我的手机" required /></label>
+                <label
+                  >有效小时<input id="pair-hours" type="number" min="1" max="168" value="24" required
+                /></label>
+                <button class="primary" id="approve-pair">批准配对</button>
+              </div>
+            </form>
+            <div class="split">
+              <form id="grant-form" class="panel stack">
+                <h2>签发临时授权</h2>
+                <label
+                  >用途<select id="grant-role">
+                    <option value="operator">手机智能体 · 提交、查看自己的工作流</option>
+                    <option value="sensor">传感器 · 仅上传指定设备读数</option>
+                  </select></label
+                >
+                <label
+                  >授权名称<input id="grant-label" maxlength="48" required placeholder="我的手机"
+                /></label>
+                <label id="grant-sensor-field" hidden
+                  >传感器 ID<input id="grant-sensor" maxlength="48"
+                /></label>
+                <label
+                  >时长（小时）<input id="hours" type="number" min="1" max="168" value="24" required
+                /></label>
+                <small>手机默认只可巡检和申请协作。签发后可编辑范围。管理员保留审批权。</small>
+                <button class="primary" id="issue-grant">签发授权</button>
+                <div id="issued" hidden>
+                  <label
+                    >仅显示一次，请妥善保存<input
+                      type="password"
+                      readonly
+                      id="issued-token"
+                      autocomplete="off"
+                  /></label>
+                  <div class="actions">
+                    <button type="button" id="copy-key">复制密钥</button
+                    ><button type="button" id="forget-key">清除</button>
+                  </div>
+                </div>
+              </form>
+              <div class="panel">
+                <h2>授权记录</h2>
+                <div id="grants"></div>
+              </div>
+            </div>
+            <form id="scope-form" class="panel stack" hidden>
+              <div class="row">
+                <h2 id="scope-title">编辑授权</h2>
+                <button type="button" id="close-scope">取消</button>
+              </div>
+              <fieldset>
+                <legend>可见设备</legend>
+                <div id="scope-devices" class="scope-grid"></div>
+              </fieldset>
+              <fieldset>
+                <legend>可申请的流程</legend>
+                <div id="scope-templates" class="scope-grid"></div>
+              </fieldset>
+              <label
+                >允许续接的会话（选填，每行一个）
+                <textarea
+                  id="scope-sessions"
+                  rows="2"
+                  maxlength="3200"
+                  placeholder="设备 ID  智能体  会话 ID"
+                ></textarea>
+              </label>
+              <small
+                >例如 mac codex
+                会话ID。续接需要勾选通用委托或多步执行。通用委托允许计费规划、隔离计算与已授权只读工具。更改范围后需重新开启「帮我批准」。连通性检查需通用委托，免审批交接需文件交接权限。留空仅允许新建会话。文件会在预览时上传至控制机。配置迁移仅限已登记的路线。智能体按所在设备的本地权限运行。</small
+              >
+              <p class="caution">保存后将停止此授权下未完成委托的后续派发。已执行的操作不会撤回。</p>
+              <button class="primary" id="save-scope">保存授权范围</button>
+            </form>
+            <div class="panel">
+              <div class="row">
+                <h2>设备与派发</h2>
+                <button class="danger" id="toggle-pause">暂停派发</button>
+              </div>
+              <p>暂停会拦住新委托、新终端任务和规则。已发出的操作需要在对应设备或会话中核对。</p>
+              <div id="bindings"></div>
+            </div>
+            <div class="panel">
+              <h2>操作审计</h2>
+              <div id="audit"></div>
+            </div>
+          </section>
+        </main>
       </div>
-      <section id="session-history-panel" class="session-history-panel" aria-labelledby="history-session-title" hidden>
-        <div class="history-header">
-          <h3 id="history-session-title">未选择对话</h3>
-          <div class="heading-actions">
-            <button id="refresh-history-button" type="button" class="small-button">刷新记录</button>
-            <button id="older-history-button" type="button" class="small-button" disabled>更早消息</button>
-          </div>
-        </div>
-        <p id="history-status" class="muted history-status"></p>
-        <pre id="session-history-transcript" class="session-transcript" tabindex="0">选择历史对话后点击“查看对话历史”，或直接在左侧选择对话。</pre>
-        <h4>会话状态 / 队列 / 待回答问题</h4>
-        <pre id="session-state-output" class="session-state-pre">-</pre>
-        <div id="pending-questions-box" class="pending-questions"></div>
-      </section>
-    </section>
-  </main>
-  <div id="auth-modal" class="auth-backdrop" hidden>
-    <section class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-      <h2 id="auth-title">连接控制台</h2>
-      <form id="auth-form" name="authForm" autocomplete="off">
-        <label for="access-key-input">访问密钥（Access Key）</label>
-        <input id="access-key-input" name="accessKey" type="password" required autocomplete="current-password">
-        <p id="auth-error" class="form-message error-text" role="alert"></p>
-        <button type="submit" class="button primary">
-          <i data-lucide="plug-zap"></i>
-          <span>连接</span>
-        </button>
-      </form>
-    </section>
-  </div>
-  <script type="module" src="/app.js"></script>
-</body>
+      <footer><span>GLCACS　/　2.1</span><i></i><span id="link">LOCAL CONTROL</span></footer>
+    </div>
+  </body>
 </html>

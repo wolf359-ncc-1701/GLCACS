@@ -785,7 +785,8 @@ export class Workflows {
     return {
       answer: task.finalAnswer.slice(0, 16000),
       source: task.finalAnswerSource,
-      sessionId: task.sessionId || null,
+      // A reconnected bridge may only replay task.result, without the earlier task.meta.
+      sessionId: task.resultMeta?.externalSessionId || task.sessionId || null,
     };
   }
 

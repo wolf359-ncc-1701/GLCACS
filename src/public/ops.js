@@ -1,3 +1,4 @@
+import { updateConsole, refreshConsole } from './app.js';
 const $ = (id) => document.getElementById(id);
 const all = (selector) => [...document.querySelectorAll(selector)];
 const esc = (text) =>
@@ -129,7 +130,7 @@ const base = '/api/v1/ops';
 let state,
   selected,
   details,
-  page = 'home',
+  page = 'direct',
   draft,
   editNote,
   activeVoice;
@@ -203,15 +204,19 @@ async function work(fn, button) {
 }
 function changeScreen(next) {
   if (page === 'access' && next !== page) wipeGrant();
+  if (next==='direct' && !canChat()) next='home';
   page = next;
+  $('frame').dataset.screen=page;
   all('[data-page]').forEach((el) => el.setAttribute('aria-pressed', String(el.dataset.page === page)));
   all('[data-view]').forEach((el) => {
     el.hidden = el.dataset.view !== page;
   });
+  if(page==='direct')refreshConsole();
   $('notices-panel').hidden = true;
   const tab = document.querySelector('[data-page="' + page + '"]');
   $('title').textContent = tab.lastChild.textContent;
   $('eyebrow').textContent = {
+    direct: 'AGENT LINK',
     home: 'MISSION CONTROL',
     history: 'ACTIVITY LOG',
     hardware: 'TELEMETRY',
@@ -246,7 +251,7 @@ function device(d) {
       : 'win';
   const agents = d.profiles
     .filter((p) => p.available || p.pipeAlive)
-    .map((p) => p.name)
+    .map((p) => ({agy:'AGY CLI','agy-app':'AGY App',codex:'Codex',dsh:'DSH'}[p.name]||p.name))
     .join(' · ');
   const access = identityLabel(d.identity);
   return (
@@ -475,7 +480,7 @@ function drawState() {
   const total = admin() ? state.attention.length : state.attention.count;
   $('attention').hidden = total === 0;
   $('attention').textContent =
-    total + ' 个原终端任务等待人工或待核对。' + (admin() ? '前往「终端与会话」查看。' : '请联系管理员查看。');
+    total + ' 个终端任务等待人工或待核对。' + (admin() ? '前往「终端与对话」查看。' : '请联系管理员查看。');
   render('recent', jobs(state.workflows.slice(0, 4)));
   drawHistory();
   $('paused').hidden = !state.paused;
@@ -1041,11 +1046,13 @@ async function showJob(id, focus = false) {
     drawDetail(job);
   }
   if (focus) {
+    if (!['home','history'].includes(page)) changeScreen('history');
     $('detail').hidden = false;
     $('detail').focus({ preventScroll: true });
     $('detail').scrollIntoView({ block: 'start' });
   }
 }
+const canChat=()=>admin() || Boolean(state?.runtime && allowed('runtime'));
 async function refresh() {
   const current = ++seq;
   const data = await request();
@@ -1072,6 +1079,7 @@ async function refresh() {
     $('composer').reset();
     $('scope-note').hidden = false;
   }
+  const signedIn=!state;
   const modeChanged = state && state.autoApproval?.revision !== data.autoApproval?.revision;
   if (modeChanged) resetPreview();
   const change = !state || modeChanged || state.grantRevision !== data.grantRevision || state.version !== data.version;
@@ -1080,6 +1088,10 @@ async function refresh() {
   online = true;
   $('link').textContent = 'LINK ONLINE';
   drawState();
+  const chat=canChat();
+  document.querySelector('[data-page="direct"]').hidden=!chat;
+  updateConsole({data,key,request,signOut,upload,canChat:chat});
+  if(signedIn || (!chat && page==='direct'))changeScreen(chat?'direct':'home');
   if (selected && !document.hidden && !details?.approval && ['home', 'history'].includes(page)) {
     if (state.workflows.find((j) => j.id === selected)?.revision !== details?.revision)
       await showJob(selected);
@@ -1116,7 +1128,7 @@ function usesRuntime() {
 }
 function canInstant() {
   return usesRuntime() || (state?.autoApproval?.enabled &&
-    ['', 'compose', 'collaborate', 'handoff'].includes($('template').value));
+    !['migrate','release'].includes($('template').value));
 }
 function layoutComposer() {
   const kind = $('template').value;
@@ -1129,7 +1141,7 @@ function layoutComposer() {
   const auto = state?.autoApproval?.enabled === true;
   $('auto-note').hidden = !auto;
   $('auto-note').textContent = auto
-    ? '帮我批准已开启 · 常规步骤自动批准，敏感操作由管理员确认。智能体可能修改文件或产生费用。'
+    ? '常规操作直接执行，敏感步骤仍需管理员确认。'
     : '';
   $('instant').hidden = !canInstant() || !!draft;
   $('preview').classList.toggle('primary', !canInstant());
@@ -1437,7 +1449,7 @@ $('sample').onclick = () => {
   work(preview, $('preview'));
 };
 $('all-jobs').onclick = () => changeScreen('history');
-$('refresh').onclick = () => work(refresh, $('refresh'));
+$('refresh').onclick = () => work(async()=>{await refresh();if(page==='direct') await refreshConsole(true);},$('refresh'));
 $('logout').onclick = signOut;
 $('toggle-pause').onclick = () =>
   work(async () => {

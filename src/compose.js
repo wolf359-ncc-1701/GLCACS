@@ -70,7 +70,7 @@ export function compose(input, goal, user, devices, selected, add) {
     requireValue(!input.sessionId || user.role === 'admin' || pinned, 'insufficient_scope', 403);
     const profile = d.profiles.find(
       (p) =>
-        ['codex', 'dsh'].includes(p.name) &&
+        ['codex', 'dsh', 'agy','agy-app'].includes(p.name) &&
         (p.available || p.pipeAlive) &&
         (!pinned || p.name === pinned.agent)
     );

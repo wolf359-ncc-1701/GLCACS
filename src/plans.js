@@ -186,7 +186,7 @@ export function buildPlan(input, user, db, ctx) {
         target: d.id,
         profile:
           d.online &&
-          d.profiles.find((p) => ['codex', 'dsh'].includes(p.name) && (p.available || p.pipeAlive)),
+          d.profiles.find((p) => ['codex', 'dsh', 'agy','agy-app'].includes(p.name) && (p.available || p.pipeAlive)),
       }))
       .filter((w) => w.profile);
     requireValue(workers.length >= 2, 'need_two_agents', 409);

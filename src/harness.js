@@ -33,6 +33,14 @@ export class HarnessService {
     const resolved = this.options.resolveBridge(target);
     if (!resolved || !resolved.online) return Promise.reject(Object.assign(new Error(`${target} bridge is offline`), { statusCode: 409, code: 'target_offline' }));
     const bridge = resolved.bridge;
+    if (payload.agent === 'agy' || payload.agent === 'agy-app') {
+      const adapter = payload.agent === 'agy' ? 'agy-cli' : 'agy-app';
+      if (!bridge.info.profiles?.some(p => p.name === payload.agent && p.adapter === adapter)) {
+        return Promise.reject(Object.assign(new Error('此设备未接入指定的 AGY 接口'), {
+          statusCode: 409, code: 'agent_unavailable'
+        }));
+      }
+    }
     const requestId = crypto.randomUUID();
     const timeout = Math.min(600_000, Math.max(5000, Number(timeoutMs) || 90_000));
     return new Promise((resolve, reject) => {
@@ -233,7 +241,7 @@ export class HarnessService {
       const task = await opts.createTask({
         target,
         kind: 'agent',
-        agent: dsh ? 'dsh' : 'codex',
+        agent,
         prompt: text,
         agentPreset: dsh && typeof input.agentPreset === 'string' ? input.agentPreset : '',
         capabilityPacks,
@@ -262,7 +270,7 @@ export class HarnessService {
           events:task.events, status:task.status, stopReason:task.finalAnswerMeta?.stopReason || task.waitingReason } : {})
       } };
     }
-    if (agent === 'codex') {
+    if (agent === 'codex'||agent==='agy'||agent==='agy-app') {
       const actionMap = {
         cancel: 'sessions.cancel',
         model: 'sessions.model',
@@ -273,7 +281,7 @@ export class HarnessService {
       };
       if (sub === 'state') return { body: await this.callBridge(target, 'sessions.state', { ...input, agent }) };
       if (actionMap[sub]) return { body: await this.callBridge(target, actionMap[sub], { ...input, agent }) };
-      return { status: 400, body: { error: { code: 'unsupported_for_codex', message: `${sub} is not supported by Codex CLI adapter` } } };
+      return { status: 400, body: { error: { code: 'unsupported_for_'+agent, message: `${sub} is not supported by ${agent}` } } };
     }
     if (sub === 'questions/answer') return { body: await this.callBridge(target, 'questions.answer', input) };
     if (sub === 'permissions/set') return { body: await this.callBridge(target, 'permissions.set', input) };

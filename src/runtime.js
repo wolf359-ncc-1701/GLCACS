@@ -5,7 +5,7 @@ import { artifact } from './artifacts.js';
 import { mentions, migrationIntent } from './compose.js';
 import { clean, hash, id, requireValue, sensorName } from './ledger.js';
 import { plannerSettings, propose } from './runtime-model.js';
-import { approvalFor, bindApprovals } from './approvals.js';
+import { approvalFor, bindApprovals, ownThread } from './approvals.js';
 
 const object = (x) => x && typeof x === 'object' && !Array.isArray(x);
 const only = (item, keys, code = 'invalid_proposal') =>
@@ -16,7 +16,9 @@ const sensitive =
 const nativeIntent =
   /(?:删除|清空).{0,30}(?:文件|目录|数据[库盘]|磁盘|项目|仓库|账号|记录|邮件)|转账|下单购买|付款|提权|卸载|格式化磁盘|公开发布|发送邮件|修改权限|\bsudo\b|\brm\s+-|\brunas\b/i;
 const profiles = (n) =>
-  (n.profiles || []).filter((p) => ['dsh', 'codex'].includes(p.name) && (p.available || p.pipeAlive));
+  (n.profiles || []).filter(
+    (p) => ['dsh', 'codex', 'agy', 'agy-app'].includes(p.name) && (p.available || p.pipeAlive)
+  );
 const eligible = (n) => n.online && n.identity === 'individual';
 const capabilities = {
   'network.check': 'network',
@@ -94,11 +96,18 @@ export function runtimeView(user, ctx) {
   };
 }
 
-function nativeStep(node, instruction, dependsOn, user, sessionId) {
+function nativeStep(node, instruction, dependsOn, user, sessionId, agent, continuation) {
+  if (continuation) sessionId = continuation.sessionId;
   if (sessionId) requireValue(sessionKey(sessionId), 'invalid_session_target');
-  const bound = sessionId && user.policy?.sessions?.find((s) => s.device === node.id && s.id === sessionId);
-  requireValue(!sessionId || user.role === 'admin' || bound, 'insufficient_scope', 403);
-  const profile = profiles(node).find((p) => !bound || p.name === bound.agent);
+  const bound =
+    !continuation &&
+    sessionId &&
+    user.policy?.sessions?.find((s) => s.device === node.id && s.id === sessionId);
+  requireValue(!sessionId || user.role === 'admin' || bound || continuation, 'insufficient_scope', 403);
+  requireValue(!bound || !agent || bound.agent === agent, 'insufficient_scope', 403);
+  const profile = profiles(node).find(
+    (p) => (!bound || p.name === bound.agent) && (!agent || p.name === agent)
+  );
   requireValue(profile, 'agent_unavailable', 409);
   if (sessionId && profile.name === 'codex')
     requireValue(/^1\.([1-9]\d*)\.|^[2-9]\d*\./.test(node.version), 'session_pin_unavailable', 409);
@@ -106,6 +115,8 @@ function nativeStep(node, instruction, dependsOn, user, sessionId) {
     action: 'agent.execute',
     target: node.id,
     agent: profile.name,
+    ...(agent ? { direct: true } : {}),
+    ...(continuation ? { previousWorkflowId: continuation.id } : {}),
     dependsOn,
     instruction: clean(instruction, 3000),
     approval: true,
@@ -288,7 +299,18 @@ export class Runtime {
     const approvalRevision = approvalFor(db, user).revision;
     only(
       input,
-      ['template', 'goal', 'targets', 'sessionId', 'fileId', 'steps', 'planner', 'budgetSec'],
+      [
+        'template',
+        'goal',
+        'targets',
+        'sessionId',
+        'fileId',
+        'steps',
+        'planner',
+        'budgetSec',
+        'agent',
+        'previousWorkflowId',
+      ],
       'unknown_plan_parameter'
     );
     const goal = clean(input.goal, 3000);
@@ -304,6 +326,14 @@ export class Runtime {
         targets.every((k) => all.some((n) => n.id === k)),
       'invalid_targets'
     );
+    if (input.agent !== undefined)
+      requireValue(
+        ['codex', 'dsh', 'agy', 'agy-app'].includes(input.agent) &&
+          planner === 'local' &&
+          targets.length === 1 &&
+          !input.steps,
+        'invalid_direct_agent'
+      );
     const named = mentions(goal, all);
     const binding = targets.length ? targets : named.map((n) => n.id);
     requireValue(
@@ -324,6 +354,21 @@ export class Runtime {
       sessionId === undefined || (sessionKey(sessionId) && pool.length === 1 && !input.steps),
       'invalid_session_target'
     );
+    let continuation;
+    if (input.previousWorkflowId !== undefined) {
+      const id = input.previousWorkflowId;
+      requireValue(
+        input.agent && !sessionId && typeof id === 'string' && /^[a-f0-9]{32}$/.test(id),
+        'invalid_session_target'
+      );
+      const thread = ownThread(db.get('workflow', id), user, db);
+      requireValue(
+        thread && thread.target === targets[0] && thread.agent === input.agent,
+        'insufficient_scope',
+        403
+      );
+      continuation = { id, sessionId: thread.sessionId };
+    }
     let file = null;
     if (input.fileId !== undefined) {
       requireValue(typeof input.fileId === 'string' && /^[a-f0-9]{16}$/.test(input.fileId), 'unknown_file');
@@ -395,7 +440,7 @@ export class Runtime {
       requireValue(binding.length <= 1, 'choose_step_device', 409);
       const node = pool.find((d) => profiles(d).length);
       requireValue(node, 'agent_unavailable', 409);
-      steps = [nativeStep(node, goal, [], user, sessionId)];
+      steps = [nativeStep(node, goal, [], user, sessionId, input.agent, continuation)];
     }
     requireValue(!this.abort.signal.aborted && current(user, db), 'grant_expired', 403);
     if (file) {

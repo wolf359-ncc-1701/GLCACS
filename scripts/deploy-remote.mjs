@@ -15,7 +15,7 @@ function deviceToken(id) {
 }
 const engine=stageEngine(fs.mkdtempSync(path.join(outDir,'engine-')));
 const modules=['bridge.mjs','isolated.mjs','network.mjs','capabilities.mjs','dsh-client.mjs','dsh-pair.mjs','dsh-harness.mjs',
-  'codex-store.mjs','codex-app-pipe.mjs','opencode-usage.mjs'].map(f=>path.join(root,'bridge',f));
+  'agy-store.mjs','agy.mjs','codex-store.mjs','codex-app-pipe.mjs','opencode-usage.mjs'].map(f=>path.join(root,'bridge',f));
 const sshKey = process.env.GLCACS_SSH_KEY || path.join(os.homedir(), '.ssh', 'glcacs_ed25519');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : 'all';
 const wsServerUrl = process.env.GLCACS_REMOTE_WS_URL || 'wss://desktop-pl0iie1.tail59f5f7.ts.net/ws/bridge';

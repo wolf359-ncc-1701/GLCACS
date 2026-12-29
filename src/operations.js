@@ -1,7 +1,7 @@
 import { Ledger, requireValue, id, sensorName, hash } from './ledger.js';
 import { dailyDue } from './schedule.js';
 import { Pairing } from './pairing.js';
-import { approvalFor, inboxDigest, setApproval } from './approvals.js';
+import { approvalFor, inboxDigest, ownThread, setApproval } from './approvals.js';
 import { postWebhook } from './webhook.js';
 import { Workflows } from './workflows.js';
 import { buildPlan } from './plans.js';
@@ -162,7 +162,7 @@ export class Operations {
     const onlineCount = devices.filter((d) => d.online).length;
     const attention = this.ctx.attention().filter((item) => visible(user, item.target));
     return {
-      version: '2.0.0',
+      version: '2.1.0',
       runtime: runtimeView(user, this.ctx),
       autoApproval: approvalFor(db, user),
       ...(can(user, 'migrate') &&
@@ -298,6 +298,17 @@ export class Operations {
     }
     requireValue(admin || user.role === 'operator', 'insufficient_scope', 403);
     if (!section && !key && get) return reply(this.snapshot(user));
+    if (section === 'readiness' && get && !key) {
+      const target = url.searchParams.get('target');
+      requireValue(can(user, 'runtime') && target && visible(user, target), 'insufficient_scope', 403);
+      const node = this.ctx.devicesView().devices.find(d => d.id === target);
+      const dsh = node?.profiles?.find(p => p.name === 'dsh');
+      requireValue(node && url.searchParams.get('agent') === 'dsh', 'invalid_targets');
+      const state = !node.online ? 'offline' : !dsh ? 'unavailable' :
+        !dsh.available ? 'pairing_required' : await this.ctx.dshReadiness(target);
+      requireValue(current(user, db), 'grant_expired', 403);
+      return reply({ state });
+    }
     if (section === 'runtime' && get && !key) {
       const view = runtimeView(user, this.ctx);
       requireValue(view, 'insufficient_scope', 403);
@@ -326,7 +337,10 @@ export class Operations {
         return;
       }
       if (get && !action) {
-        if (key) return reply(this.flows.get(key, user));
+        if (key) {
+          const job = this.flows.get(key, user);
+          return reply(ownThread(job, user, db) ? { ...job, canContinue: true } : job);
+        }
         const offset = Number(url.searchParams.get('offset') || '0');
         const limit = Number(url.searchParams.get('limit') || '80');
         requireValue(

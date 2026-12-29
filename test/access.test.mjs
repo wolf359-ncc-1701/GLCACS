@@ -30,7 +30,7 @@ test('devices:read provides discovery without paths, secrets or task privileges'
   assert.equal(snapshot.onlineCount, 1);
   const mac = snapshot.devices.find((d) => d.id === 'mac');
   assert.ok(mac.capabilities.includes('device.health'));
-  assert.equal(mac.version, '2.0.0');
+  assert.equal(mac.version, '2.1.0');
   assert.equal(mac.identity, 'individual');
   assert.ok(!JSON.stringify(snapshot).includes('secret-path'));
   await r.request('v1/devices', undefined, 'runs', 403);
@@ -46,8 +46,49 @@ test('private attempt and callback credentials are never returned to task client
     'admin',
     201
   );
-  for (const data of [task, (await r.request('tasks/' + task.id)).task, (await r.request('tasks')).tasks[0]]) {
+  for (const data of [
+    task,
+    (await r.request('tasks/' + task.id)).task,
+    (await r.request('tasks')).tasks[0],
+  ]) {
     for (const key of ['runToken', 'webhookUrl', 'idempotencyFingerprint'])
       assert.ok(!Object.hasOwn(data, key), key);
   }
+});
+
+test('DSH readiness is scoped, coalesced, and does not expose bridge responses', async (t) => {
+  const r = await rig(t);
+  const phone = await r.connect('phone', { profiles: { dsh: { type: 'dsh', token: 'fixture' } } });
+  const url = 'v1/ops/readiness?agent=dsh&target=phone';
+  const grant = async (devices, templates) =>
+    (
+      await r.request(
+        'v1/ops/grants',
+        { label: 'mobile', role: 'operator', hours: 1, policy: { devices, templates } },
+        'admin',
+        201
+      )
+    ).token;
+  const allowed = await grant(['phone'], ['runtime']);
+  const elsewhere = await grant(['mac'], ['runtime']);
+  const limited = await grant(['phone'], ['hardware']);
+  let calls = 0;
+  phone.handleHarnessMessage = async ({ requestId, action }) => {
+    calls++;
+    assert.equal(action, 'models.list');
+    phone.send({
+      type: 'harness.response',
+      requestId,
+      ok: true,
+      data: { models: [{ id: 'private-label' }] },
+    });
+  };
+  for (const token of [elsewhere, limited, 'runs']) await r.request(url, undefined, token, 403);
+  assert.equal(calls, 0);
+  const states = await Promise.all(
+    [allowed, 'admin', allowed].map((token) => r.request(url, undefined, token))
+  );
+  assert.deepEqual(states, [{ state: 'ready' }, { state: 'ready' }, { state: 'ready' }]);
+  assert.equal(calls, 1);
+  await r.request(url.replace('dsh', 'codex'), undefined, allowed, 400);
 });

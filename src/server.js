@@ -755,14 +755,15 @@ export function createControlServer(options = {}) {
     const webhookUrl = await assertWebhookTarget(input.webhookUrl, {
       allowedHosts: Array.isArray(config.webhookAllowedHosts) ? config.webhookAllowedHosts : []
     });
-    const isDsh = input.agent === 'dsh';
-    const modelRecommendation = kind === 'agent' && !isDsh
+    const agy = input.agent === 'agy' || input.agent === 'agy-app';
+    const nativeModel = agy || input.agent === 'dsh';
+    const modelRecommendation = kind === 'agent' && !nativeModel
       ? recommendModelForTask(promptText, { requestedModel: input.model || '' })
       : null;
     const model = kind === 'agent'
       ? String(input.model || modelRecommendation?.model || '').trim().slice(0, 200)
       : '';
-    if (kind === 'agent' && !isDsh && isBareProviderModel(model)) {
+    if (kind === 'agent' && !nativeModel && isBareProviderModel(model)) {
       throw Object.assign(new Error(`Bare model name is not allowed: ${model}`), {
         statusCode: 400,
         code: 'model_invalid',
@@ -802,7 +803,18 @@ export function createControlServer(options = {}) {
     const resolved = resolveTarget(target);
     if (!resolved) throw Object.assign(new Error(`Unknown target: ${target}`), { statusCode: 404, code: 'unknown_target' });
     if (!resolved.online && input.queueOffline !== true) throw Object.assign(new Error(`${resolved.label} is offline`), { statusCode: 409, code: 'target_offline' });
-    const routeSelection = kind === 'agent' && !isDsh && model
+    if (kind === 'agent' && agy) {
+      const expected = input.agent === 'agy' ? 'agy-cli' : 'agy-app';
+      if (!resolved.online || !resolved.bridge.info.profiles?.some(p => p.name === input.agent && p.adapter === expected && p.available)) {
+        throw Object.assign(new Error('设备未启用所选 AGY 入口，请检查桥接与本机应用。'),{statusCode:409,code:'agent_unavailable'});
+      }
+      if ((model && !/^[a-z0-9][a-z0-9._:-]{0,119}$/i.test(model)) || input.modelProvider ||
+          (input.agent==='agy-app' && (input.cwd || input.reasoningEffort || (model && input.sessionId && input.sessionId!=='__new__'))) ||
+          (input.reasoningEffort && !['none','low','medium','high','xhigh','max'].includes(input.reasoningEffort))) {
+        throw Object.assign(new Error('请核对 AGY 模型或档位。App 续聊沿用原模型和工作区。'),{statusCode:400,code:'invalid_agy_options'});
+      }
+    }
+    const routeSelection = kind === 'agent' && !nativeModel && model
       ? selectTaskRoute(model, routeBreaker, { now: Date.now() })
       : { model, routeTier: null, circuitState: 'closed', routeFallback: null };
     const routedModel = routeSelection.model || model;
@@ -827,7 +839,7 @@ export function createControlServer(options = {}) {
         suggestion: '冷却期后系统会用 half-open 探测原线路，成功则自动恢复。'
       });
     }
-    if (kind === 'agent' && resolved.online) {
+    if (kind === 'agent' && !nativeModel && resolved.online) {
       const profiles = Array.isArray(resolved.bridge.info.profiles) ? resolved.bridge.info.profiles : [];
       const codexProfile = profiles.find((profile) => profile.name === 'codex' || profile.adapter === 'codex');
       if (codexProfile && codexProfile.pipePreferred !== false && typeof codexProfile.pipeAlive === 'boolean') {
@@ -911,7 +923,7 @@ export function createControlServer(options = {}) {
   function scheduleRouteFallback(task, bridge, errorCode) {
     if (!task || task.kind !== 'agent' || !isCircuitFailureCode(errorCode)) return false;
     // No automatic replay after acceptance or when any external effect is possible.
-    if (task.agent==='dsh' || task.startedAt || task.output || task.events?.length ||
+    if (['dsh','agy','agy-app'].includes(task.agent) || task.startedAt || task.output || task.events?.length ||
         task.resultMeta?.externalSessionId || task.idempotencyKey?.startsWith('ops.')) return false;
     if ((task.routeAttempt || 0) >= 2) return false;
     const currentTier = task.routeTier || routeTierForModel(task.model)?.id || null;
@@ -1659,11 +1671,32 @@ export function createControlServer(options = {}) {
       capabilities: d.capabilities || [], identity: !individual ? 'shared' : !secrets.deviceTokens[d.id] ? 'disabled' :
         ops.revoked(d.id,secrets.deviceTokens[d.id]) ? 'revoked' : 'individual',
       profiles: (d.profiles || []).filter(p => p && typeof p.name === 'string').map(p =>
-        ({ name: p.name, available: p.available === true, pipeAlive: p.pipeAlive ?? null }))
+        ({ name: p.name, available: p.available === true && (p.name==='agy'?p.adapter==='agy-cli':p.name!=='agy-app'||p.adapter==='agy-app'), pipeAlive: p.pipeAlive ?? null }))
     })) };
   }
 
+  // A paired Termux bridge can stay online while the DSH Go process is stopped.
+  // Share a short-lived, read-only probe across tabs. Never pass the model catalog
+  // or bridge error payload on to a scoped operator.
+  const dshProbes = new WeakMap();
   const ops = new Operations({
+    async dshReadiness(id) {
+      const target = resolveTarget(id);
+      if (!target?.online) return 'offline';
+      const { bridge } = target;
+      const cached = dshProbes.get(bridge);
+      if (cached && cached.expires > Date.now()) return cached.state;
+      const state = harnessService.callBridge(id, 'models.list', { agent: 'dsh' }, 6500)
+        .then(() => 'ready', error => {
+          if (error.code === 'DSH_AUTH_REQUIRED') return 'pairing_required';
+          if (error.code === 'bridge_timeout') return 'timeout';
+          return 'unavailable';
+        });
+      const entry = { state, expires: Infinity };
+      dshProbes.set(bridge, entry);
+      entry.expires = Date.now() + ((await state) === 'ready' ? 5000 : 1000);
+      return state;
+    },
     dataDir, config, devicesView, files, grantFile, requireAuth, sendJson, readJsonBody, bearerFrom,
     resume() { for (const b of bridges.values()) flushQueuedForBridge(b); },
     deviceCredential: id => individual && typeof id==='string' && Object.hasOwn(secrets.deviceTokens,id) && secrets.deviceTokens[id],
@@ -1698,7 +1731,7 @@ export function createControlServer(options = {}) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'2.0.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
+      return sendJson(res, 200, { ok: true, service: 'GLCACS', version:'2.1.0', uptimeSec: Math.round(process.uptime()), onlineCount: bridges.size });
     }
     if (!requireAuth(req, res)) return;
 
@@ -1771,9 +1804,9 @@ export function createControlServer(options = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendError(res, 405, 'method_not_allowed', 'Method not allowed');
     }
-    const fileName = url.pathname === '/' ? 'index.html' : ['/ops','/ops/'].includes(url.pathname) ? 'ops.html' : url.pathname.slice(1);
+    const fileName = ['/','/ops','/ops/','/ops.html'].includes(url.pathname) ? 'index.html' : url.pathname.slice(1);
     const allowed = new Set(['index.html', 'app.js', 'styles.css', 'lucide-subset.js',
-      'ops.html','ops.css','ops.js','antonio-latin.woff2','OFL-antonio.txt',
+      'ops.css','ops.js','diagram.js','antonio-latin.woff2','OFL-antonio.txt',
       'glcacs.svg', 'glcacs-icon.svg', 'apple-touch-icon.png']);
     if (!allowed.has(fileName)) {
       securityHeaders(res);

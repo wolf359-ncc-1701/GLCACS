@@ -29,7 +29,7 @@ export function offeredCapabilities(config) {
       (name !== 'data.compute' || hasCompute()) &&
       (name !== 'git.inspect' || projects.length > 0)
   );
-  return { version: '2.0.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
+  return { version: '2.1.0', capabilities, projects: capabilities.includes('git.inspect') ? projects : [] };
 }
 
 export function cpuCount(

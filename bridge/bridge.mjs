@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
+import { AgyHarness } from './agy.mjs';
+import { isAgy } from './agy-store.mjs';
 import { DshClient } from './dsh-client.mjs';
 import { CodexStore } from './codex-store.mjs';
 import { DshHarness } from './dsh-harness.mjs';
@@ -34,10 +36,11 @@ export function defaultProfiles(platform = process.platform) {
     },
     agy: {
       type: 'process',
-      label: 'agy',
+      label: 'AGY CLI',
+      adapter: 'agy-cli',
       command: 'agy',
       args: [],
-      promptMode: 'arg'
+      promptMode: 'stdin'
     },
     dsh: {
       type: 'dsh',
@@ -214,6 +217,7 @@ export class BridgeAgent {
     }
     this.profiles = buildProfiles(this.config);
     this.dshClients = new Map();
+    this.ags = new Map();
     this.dshHarnesses = new Map();
     this.sessionQueues = new Map();
     this.sessionActive = new Map();
@@ -405,6 +409,15 @@ export class BridgeAgent {
           reason: available ? null : 'DSH pairing session not found'
         };
       }
+      if (isAgy(name)) {
+        const agy=this.getAgy(name);
+        const app=name==='agy-app';
+        const available=agy.available;
+        return { name, type:'process', adapter:app?'agy-app':'agy-cli',
+          label:profile.label||(app?'AGY App':'AGY CLI'), available,
+          historyAvailable:fs.existsSync(agy.store.file),
+          reason:available?null:(app?'请先打开 Antigravity App':'未找到 AGY CLI') };
+      }
       const resolved = resolveExecutable(profile.command, this.config.extraPath);
       const isCodex = profile.adapter === 'codex' || name === 'codex';
       return {
@@ -587,10 +600,10 @@ export class BridgeAgent {
   }
 
   sessionLockKey(task) {
-    const isCodex = (task.agent || this.config.defaultAgent || 'codex') !== 'dsh';
-    if (!isCodex || task.kind !== 'agent') return null;
+    const adapter=this.localAdapter(task);
+    if (adapter==='dsh' || task.kind !== 'agent') return null;
     const ref = task.sessionId && task.sessionId !== '__new__' ? task.sessionId : (task.sessionTitle || '');
-    return ref ? `codex:${String(ref).trim().toLowerCase()}` : null;
+    return ref ? `${adapter}:${String(ref).trim().toLowerCase()}` : null;
   }
 
   enqueue(task) {
@@ -631,9 +644,10 @@ export class BridgeAgent {
           return;
         }
         queue.unshift(task);
-        if (activeRecord) {
+        if (activeRecord && task.agent!=='agy-app') {
           activeRecord.termination = 'interrupted';
-          if (activeRecord.child) { activeRecord.controller.abort(); killProcessTree(activeRecord.child); }
+          if (activeRecord.child || activeRecord.task.agent==='agy') activeRecord.controller.abort();
+          if (activeRecord.child) killProcessTree(activeRecord.child);
           activeRecord.wakeWait?.();
         }
       } else queue.push(task);
@@ -666,7 +680,7 @@ export class BridgeAgent {
         this.send({
           type: 'task.result',
           id: task.id,
-          status: controller.signal.aborted ? 'cancelled' : 'failed',
+          status: record.termination === 'timeout' ? 'timeout' : controller.signal.aborted ? 'cancelled' : 'failed',
           error: record.termination === 'interrupted' ? 'Interrupted by steer message' : (error.message || String(error)),
           meta: { externalSessionId: record.threadId || task.sessionId || undefined }
         });
@@ -806,6 +820,7 @@ export class BridgeAgent {
   }
 
   runProcessProfile(record, profileName, profile) {
+    if (isAgy(profileName)) return this.getAgy(profileName).run(this,record);
     if (profileName === 'codex' || profile.adapter === 'codex') return this.runCodexTask(record, profileName, profile);
     const { task } = record;
     const executable = resolveExecutable(profile.command, this.config.extraPath);
@@ -933,17 +948,7 @@ export class BridgeAgent {
       }
       const reasoningEffort = resolveTaskReasoningEffort(modelUsed, task.reasoningEffort);
       record.threadId = resumeId || '';
-      const localFiles = [];
-      for (const file of task.files || []) {
-        const buf = await this.fetchTaskFileBuffer(file);
-        const dir = path.join(this.baseDir, 'file-cache', task.id);
-        fs.mkdirSync(dir, { recursive: true });
-        const safeName = String(file.name || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(-100) || 'file';
-        const localPath = path.join(dir, safeName);
-        fs.writeFileSync(localPath, buf);
-        localFiles.push({ ...file, localPath });
-      }
-      this.cleanupFileCache();
+      const localFiles = await this.materializeFiles(task);
       let prompt = task.prompt || (localFiles.length ? '请查看用户上传的附件并完成任务。' : '');
       if (localFiles.length) {
         prompt += `\n\n[用户随消息上传了以下附件，文件已保存在本机，请使用工具读取；图片也已通过图片参数附加：]\n${localFiles.map((f) => `- ${f.name} (${f.mimeType || 'unknown'}) -> ${f.localPath}`).join('\n')}`;
@@ -1050,7 +1055,10 @@ export class BridgeAgent {
   }
 
   async refreshPipeHealth(force = false) {
-    if (!Object.values(this.profiles).some((profile) => profile.adapter === 'codex' || profile.command === 'codex')) return;
+    if (!Object.values(this.profiles).some((profile) => profile.adapter === 'codex' || profile.command === 'codex')) {
+      if(this.profiles['agy-app'] || this.profiles.agy)this.send({type:'profiles',profiles:this.profileInfo()});
+      return;
+    }
     if (force) this.appPipeCheckedAt = 0;
     await this.isAppPipeAvailable();
     this.send({ type: 'profiles', profiles: this.profileInfo() });
@@ -1390,17 +1398,91 @@ export class BridgeAgent {
     });
   }
 
-  codexSessionState(payload = {}) {
+  localSessionAction(action, payload={}) {
+    const adapter=this.localAdapter(payload);
+    switch(action) {
+        case 'sessions.state':
+          return this.localSessionState(payload);
+        case 'sessions.cancel': {
+          const ids = [];
+          for (const r of this.active.values()) {
+            if (this.localAdapter(r.task)!==adapter) continue;
+            if ((payload.taskId && r.task.id === payload.taskId) || (payload.sessionId && (r.threadId === payload.sessionId || r.task.sessionId === payload.sessionId || r.lockKeys?.has(`${adapter}:${String(payload.sessionId).toLowerCase()}`)))) {
+              ids.push(r.task.id);
+              this.cancel(r.task.id);
+            }
+          }
+          return { cancelled: ids, state: this.localSessionState(payload) };
+        }
+        case 'queue.update': {
+          const itemId = String(payload.itemId || '');
+          const act = typeof payload.action === 'string' ? { kind: payload.action } : (payload.action || {});
+          const kind = act.kind || 'remove';
+          let targetTask = null;
+          for (const [key, items] of this.sessionQueues) {
+            if (!key.startsWith(adapter+':')) continue;
+            const idx = items.findIndex((t) => t.id === itemId && (!payload.sessionId || t.sessionId === payload.sessionId));
+            if (idx >= 0) {
+              targetTask = items[idx];
+              if (kind === 'remove' || kind === 'cancel') { this.cancel(itemId); }
+              else if (kind === 'edit') { targetTask.prompt = String(act.text ?? (Array.isArray(act.content) ? act.content.map((c) => c.text || '').join('\n') : act.content || '')); }
+              else if (kind === 'steer') { items.splice(idx, 1); targetTask.mode = 'steer'; this.enqueue(targetTask); }
+              break;
+            }
+          }
+          return { updated: itemId, kind, found: Boolean(targetTask), state: this.localSessionState(payload) };
+        }
+    }
+  }
+
+  localAdapter(task) {
+    const agent=task.agent || this.config.defaultAgent || 'codex';
+    return isAgy(agent)||agent==='dsh'?agent:'codex';
+  }
+
+  getAgy(name) {
+    if (!this.ags.get(name)?.command) {
+      const profile=this.profiles[name];
+      if (!profile) throw new Error('此设备未启用指定的 AGY 入口。');
+      const resolved=profile.command && resolveExecutable(profile.command,this.config.extraPath);
+      this.ags.set(name,new AgyHarness(name,profile,resolved));
+    }
+    return this.ags.get(name);
+  }
+
+  async materializeFiles(task) {
+    const localFiles = [];
+    for (const file of task.files || []) {
+      const buf = await this.fetchTaskFileBuffer(file);
+      const dir = path.join(this.baseDir, 'file-cache', task.id);
+      fs.mkdirSync(dir, { recursive: true });
+      const safeName = String(file.name || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(-100) || 'file';
+      const leaf = safeName.replace(/[ .]+$/, '') || 'file';
+      const base = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(leaf) ? '_'+leaf : leaf;
+      let name=base;
+      for(let i=1;localFiles.some(f=>path.basename(f.localPath).toLowerCase()===name.toLowerCase());i++)name=i+'-'+base;
+      const localPath = path.join(dir, name);
+      fs.writeFileSync(localPath, buf);
+      localFiles.push({ ...file, localPath });
+    }
+    this.cleanupFileCache();
+    return localFiles;
+  }
+
+  localSessionState(payload = {}) {
+    const adapter=this.localAdapter(payload);
     const sid = String(payload.sessionId || '');
-    const skey = sid ? `codex:${sid.toLowerCase()}` : '';
+    const skey = sid ? `${adapter}:${sid.toLowerCase()}` : '';
     const jobs = [];
     for (const r of this.active.values()) {
+      if(this.localAdapter(r.task)!==adapter)continue;
       if ((sid && (r.threadId === sid || r.task.sessionId === sid || r.lockKeys?.has(skey))) || (payload.taskId && r.task.id === payload.taskId)) {
         jobs.push({ taskId: r.task.id, sessionId: r.threadId || r.task.sessionId, prompt: String(r.task.prompt || '').slice(0, 200), model: r.task.model || '' });
       }
     }
     const queue = [];
     for (const [key, items] of this.sessionQueues) {
+      if (!key.startsWith(adapter+':'))continue;
       for (const t of items) {
         if (!sid || key === skey || t.sessionId === sid || t.sessionTitle === sid) queue.push({ itemId: t.id, taskId: t.id, prompt: String(t.prompt || '').slice(0, 200), mode: t.mode || 'queue' });
       }
@@ -1424,6 +1506,7 @@ export class BridgeAgent {
         if (provider !== 'opencode-go') throw new Error(`Unsupported usage provider: ${provider}`);
         return reply(true, await readCcSwitchOpenCodeUsage());
       }
+      if(isAgy(payload.agent))return reply(true, await this.getAgy(payload.agent).handle(action,payload,this));
       if (this.isDshRequest(payload)) {
         const profile = this.profiles[payload.agent] || this.profiles.dsh;
         const harness = this.getDshHarness(profile.name || 'dsh', profile);
@@ -1449,34 +1532,9 @@ export class BridgeAgent {
           return reply(true, { sessionId: payload.sessionId || '', ...selection, note: 'Applies on the next message sent to this session.' });
         }
         case 'sessions.state':
-          return reply(true, this.codexSessionState(payload));
-        case 'sessions.cancel': {
-          const ids = [];
-          for (const r of this.active.values()) {
-            if ((payload.taskId && r.task.id === payload.taskId) || (payload.sessionId && (r.threadId === payload.sessionId || r.task.sessionId === payload.sessionId || r.lockKeys?.has(`codex:${String(payload.sessionId).toLowerCase()}`)))) {
-              ids.push(r.task.id);
-              this.cancel(r.task.id);
-            }
-          }
-          return reply(true, { cancelled: ids, state: this.codexSessionState(payload) });
-        }
-        case 'queue.update': {
-          const itemId = String(payload.itemId || '');
-          const act = typeof payload.action === 'string' ? { kind: payload.action } : (payload.action || {});
-          const kind = act.kind || 'remove';
-          let targetTask = null;
-          for (const [key, items] of this.sessionQueues) {
-            const idx = items.findIndex((t) => t.id === itemId);
-            if (idx >= 0) {
-              targetTask = items[idx];
-              if (kind === 'remove' || kind === 'cancel') { this.cancel(itemId); }
-              else if (kind === 'edit') { targetTask.prompt = String(act.text ?? (Array.isArray(act.content) ? act.content.map((c) => c.text || '').join('\n') : act.content || '')); }
-              else if (kind === 'steer') { items.splice(idx, 1); targetTask.mode = 'steer'; this.enqueue(targetTask); }
-              break;
-            }
-          }
-          return reply(true, { updated: itemId, kind, found: Boolean(targetTask), state: this.codexSessionState(payload) });
-        }
+        case 'sessions.cancel':
+        case 'queue.update':
+          return reply(true, this.localSessionAction(action,payload));
         case 'sessions.rename': {
           if (!(await this.isAppPipeAvailable())) throw new Error('Codex App pipe is not available for rename');
           return reply(true, await this.getAppPipe().callTool('set_thread_title', { threadId: payload.sessionId, title: String(payload.title || ''), source: 'codex' }));

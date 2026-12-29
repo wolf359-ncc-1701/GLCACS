@@ -101,6 +101,8 @@ try {
   const expect = async (selector, text) => page.locator(selector).filter({ hasText: text }).first().waitFor();
   const reply = await page.goto(r.base + '/ops#key=admin');
   assert.equal(reply.status(), 200);
+  await expect('#direct', '终端');
+  await open('home');
   await expect('#nodes', 'Mac');
   assert.equal(new URL(page.url()).hash, '');
   await shot('desktop');
@@ -206,6 +208,7 @@ try {
   assert.match(code, /^\d{10}$/);
   await page.fill('#pair-input', code);
   await page.click('#approve-pair');
+  await phone.locator('[data-page="home"]').click();
   await phone.locator('#nodes').filter({ hasText: 'Mac' }).waitFor();
   assert.equal(await phone.locator('[data-page="access"]').isVisible(), false);
   await phone.fill('#goal', '三端晨检');
@@ -337,14 +340,16 @@ try {
     await page.setViewportSize({ width, height: 850 });
     await checkWordmark(page);
   }
-  await page.click('a[href="/ops"]');
+  await open('home');
   await expect('#nodes', 'Windows');
-  assert.ok(await page.locator('#legacy').isVisible());
+  await open('direct');
+  await expect('#channels','终端命令');
   await page.goto(r.base + '/');
   await page.goto(r.base + '/ops#key=' + token);
+  await open('home');
   await expect('#nodes', 'Windows');
   assert.equal(await page.locator('[data-page="access"]').isVisible(), false);
-  assert.equal(await page.locator('#legacy').isVisible(), false);
+  assert.equal(await page.locator('[data-channel=command]').count(), 0);
   await page.click('#logout');
   await page.waitForSelector('#login-key:visible');
   assert.deepEqual(errors, []);

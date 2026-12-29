@@ -1,7 +1,9 @@
 param(
   [string]$RootDir = (Split-Path -Parent $PSScriptRoot),
   [switch]$EnableFunnel,
-  [switch]$TailscaleServe
+  [switch]$TailscaleServe,
+  [string]$AgyCliPath,
+  [string]$AgyAppPath
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $RootDir
@@ -43,6 +45,25 @@ if (-not $codexExe) {
 }
 $codexProfile = if ($codexExe) { @{ command = $codexExe } } else { @{} }
 $bridgeConfig.profiles = [ordered]@{ dsh = $null; codex = $codexProfile }
+# App access is opt-in. Keep previous AGY choices, including an explicitly disabled CLI.
+if (Test-Path -LiteralPath $bridgeConfigPath) {
+  $existing = (Get-Content -LiteralPath $bridgeConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json).profiles
+  foreach ($name in 'agy', 'agy-app') {
+    if ($existing -and $existing.PSObject.Properties[$name]) {
+      $bridgeConfig.profiles[$name] = $existing.$name
+    }
+  }
+}
+if ($AgyCliPath) {
+  $bridgeConfig.profiles['agy'] = @{ command = (Get-Item -LiteralPath $AgyCliPath -ErrorAction Stop).FullName }
+}
+if ($AgyAppPath) {
+  $bridgeConfig.profiles['agy-app'] = @{
+    command = (Get-Item -LiteralPath $AgyAppPath -ErrorAction Stop).FullName
+    adapter = 'agy-app'
+    label = 'AGY App'
+  }
+}
 $bridgeConfig | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $bridgeConfigPath -Encoding UTF8
 
 function Test-LocalServer {
